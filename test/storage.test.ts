@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { homedir } from "os";
 import { JsonRpcProvider, ethers } from "ethers";
-import { runCommand, runCommandAs, projectRoot } from "./util.js";
+import { runCommand, runCommandAs, projectRoot, execPromise } from "./util.js";
 
 describe("Ocean CLI Persistent Storage", function () {
   this.timeout(200000);
@@ -171,6 +171,38 @@ describe("Ocean CLI Persistent Storage", function () {
       if (fs.existsSync(downloadedPath)) {
         expect(fs.statSync(downloadedPath).size).to.equal(0);
       }
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not suggest resume for an untouched stale file when the download fails before writing", async function () {
+    // Regression: offset 0 + a pre-existing unrelated file + a download that
+    // fails before the output is opened (missing remote file) must NOT report
+    // the stale file as a resumable partial, or a follow-up `offset` would
+    // append the remote tail onto stale content and corrupt it.
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-stale");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const missingName = "does-not-exist-stale.txt";
+    const stalePath = path.join(downloadDir, missingName);
+    try {
+      fs.writeFileSync(stalePath, "WRONG!"); // 6 bytes, unrelated to the bucket
+      // The CLI prints to stderr and exits 0, so capture stderr directly.
+      const { stdout, stderr } = await execPromise(
+        `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
+        { cwd: projectRoot },
+      );
+      expect(stdout).to.not.match(/downloaded/i);
+      // The core fix: a stale, unrelated file is never advertised as resumable.
+      expect(stderr).to.not.match(/Resume with offset/i);
+      // Integrity: the file never received remote bytes. Depending on where the
+      // lib throws it is either untouched ("WRONG!") or truncated to empty if
+      // offset-0 opened the stream first — never appended/corrupted.
+      const after = fs.existsSync(stalePath)
+        ? fs.readFileSync(stalePath).toString("utf-8")
+        : "";
+      expect(after).to.not.match(/alice/i);
+      expect(["WRONG!", ""]).to.include(after);
     } finally {
       fs.rmSync(downloadDir, { recursive: true, force: true });
     }

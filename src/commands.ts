@@ -4324,6 +4324,11 @@ export class Commands {
   }
 
   public async downloadBucketFile(args: string[]): Promise<void> {
+    // Tracks whether THIS run opened the output file. A failure before this is
+    // set (e.g. the provider rejects a missing file) leaves any pre-existing
+    // file on disk untouched and unrelated, so it must not be advertised as a
+    // resumable partial. Only a resume hint for a file this run wrote is valid.
+    let outputInitialized = false;
     try {
       const bucketId = args[1];
       const fileName = args[2];
@@ -4417,6 +4422,10 @@ export class Commands {
         outPath,
         offset > 0 ? { flags: "a" } : {},
       );
+      // From here the output belongs to this run: for offset 0 the stream opens
+      // with the default "w" flag, truncating any pre-existing same-named file,
+      // so a later partial is genuinely ours.
+      outputInitialized = true;
       // If the write side fails (ENOSPC, etc.), abort the provider read at once
       // rather than letting it run on until the timeout.
       out.once("error", () => abortController.abort());
@@ -4431,25 +4440,29 @@ export class Commands {
       );
     } catch (error) {
       console.error(chalk.red("Error downloading file: "), error);
-      // A partial file is left in place so the download can be resumed; point
-      // the user at the right offset instead of letting it look complete.
-      try {
-        const base = path.basename(args[2] || "");
-        if (base && base !== "." && base !== "..") {
-          const outPath = path.join(args[3] || ".", base);
-          if (fs.existsSync(outPath)) {
-            const size = fs.statSync(outPath).size;
-            if (size > 0) {
-              console.error(
-                chalk.yellow(
-                  `Partial file kept (${size} bytes): ${outPath}. Resume with offset ${size}.`,
-                ),
-              );
+      // Only hint resume when this run actually opened the output and wrote a
+      // genuine partial. If the download failed before the output was opened,
+      // any file on disk is a pre-existing, unrelated one — suggesting resume
+      // against it would corrupt it on the next append.
+      if (outputInitialized) {
+        try {
+          const base = path.basename(args[2] || "");
+          if (base && base !== "." && base !== "..") {
+            const outPath = path.join(args[3] || ".", base);
+            if (fs.existsSync(outPath)) {
+              const size = fs.statSync(outPath).size;
+              if (size > 0) {
+                console.error(
+                  chalk.yellow(
+                    `Partial file kept (${size} bytes): ${outPath}. Resume with offset ${size}.`,
+                  ),
+                );
+              }
             }
           }
+        } catch {
+          // best-effort hint only
         }
-      } catch {
-        // best-effort hint only
       }
     }
   }

@@ -208,6 +208,30 @@ describe("Ocean CLI Persistent Storage", function () {
     }
   });
 
+  it("does not suggest resume when the output cannot be opened for writing", async function () {
+    // Regression: the output open fails AFTER the provider returns a stream.
+    // A directory sitting where the output file would go makes the "w" open
+    // fail with EISDIR (robust regardless of uid, unlike a chmod 0o444 file
+    // that root could still write). The untouched directory must not be
+    // reported as a resumable partial.
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-openfail");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const outPath = path.join(downloadDir, fileName);
+    fs.mkdirSync(outPath, { recursive: true }); // occupy the output path
+    try {
+      const { stdout, stderr } = await execPromise(
+        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
+        { cwd: projectRoot },
+      );
+      expect(stdout).to.not.match(/downloaded/i);
+      expect(stderr).to.not.match(/Resume with offset/i);
+      // The pre-existing entry is untouched (still a directory).
+      expect(fs.statSync(outPath).isDirectory()).to.equal(true);
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
   it("Alice should delete the file from the bucket", async function () {
     const output = await runCommand(
       `npm run cli deleteFile ${bucketId} ${fileName}`,

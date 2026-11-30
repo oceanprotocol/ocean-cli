@@ -4422,12 +4422,17 @@ export class Commands {
         outPath,
         offset > 0 ? { flags: "a" } : {},
       );
-      // From here the output belongs to this run: for offset 0 the stream opens
-      // with the default "w" flag, truncating any pre-existing same-named file,
-      // so a later partial is genuinely ours.
-      outputInitialized = true;
-      // If the write side fails (ENOSPC, etc.), abort the provider read at once
-      // rather than letting it run on until the timeout.
+      // Mark the output as ours only once it is actually opened. createWriteStream
+      // opens the file asynchronously, so 'open' fires only after a successful
+      // fs.open — by then, for offset 0, the "w" flag has truncated any
+      // pre-existing file, so a later partial is genuinely ours. If the open
+      // fails (EACCES/EISDIR on an existing entry), 'open' never fires and the
+      // untouched entry is left alone and never advertised as resumable.
+      out.once("open", () => {
+        outputInitialized = true;
+      });
+      // If the write side fails (open error, ENOSPC, etc.), abort the provider
+      // read at once rather than letting it run on until the timeout.
       out.once("error", () => abortController.abort());
       await pipeline(counted, out, { signal });
 

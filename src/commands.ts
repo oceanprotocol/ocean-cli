@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import util from "util";
+import { pipeline } from "stream/promises";
 import {
   createAssetUtil,
   handleComputeOrder,
@@ -113,6 +114,7 @@ import {
 } from "./searchResourcesHelpers.js";
 
 const UPLOAD_TIMEOUT_MS = 30 * 60_000;
+const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 
 // Upper bound for a single compute-provider DHT search (per tier). A DHT lookup keeps querying
 // the network for the full window rather than returning early, so in practice this is also how
@@ -4318,6 +4320,128 @@ export class Commands {
       console.log(util.inspect(result, false, null, true));
     } catch (error) {
       console.error(chalk.red("Error deleting file: "), error);
+    }
+  }
+
+  public async downloadBucketFile(args: string[]): Promise<void> {
+    try {
+      const bucketId = args[1];
+      const fileName = args[2];
+      const destPath = args[3] || ".";
+      if (!bucketId || !fileName) {
+        console.error(chalk.red("bucketId and fileName are required"));
+        return;
+      }
+      // Strict offset parse: parseInt would accept junk suffixes ("6abc" -> 6),
+      // so validate the raw token first. Empty/omitted -> 0.
+      const rawOffset = args[4];
+      if (
+        rawOffset !== undefined &&
+        rawOffset !== null &&
+        rawOffset !== "" &&
+        !/^\d+$/.test(String(rawOffset))
+      ) {
+        console.error(chalk.red("offset must be a non-negative integer"));
+        return;
+      }
+      const offset = rawOffset ? parseInt(String(rawOffset), 10) : 0;
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        console.error(chalk.red("offset must be a non-negative integer"));
+        return;
+      }
+
+      // Write into destPath under the file's basename. Bucket file names may
+      // contain "/"; basename strips directory components, preventing a
+      // node-/bucket-supplied name from escaping destPath. Reject the residual
+      // "."/".." cases, which would resolve to a directory (EISDIR on write).
+      const base = path.basename(fileName);
+      if (!base || base === "." || base === "..") {
+        console.error(chalk.red(`Invalid file name: ${fileName}`));
+        return;
+      }
+      const outPath = path.join(destPath, base);
+
+      // Create the destination dir up front so createWriteStream does not fail
+      // asynchronously with an unhandled 'error' event.
+      fs.mkdirSync(destPath, { recursive: true });
+
+      // Resume safety: appending only makes sense when the existing file is
+      // exactly `offset` bytes; otherwise we'd duplicate or gap the data.
+      if (offset > 0) {
+        let existingSize = 0;
+        try {
+          existingSize = fs.statSync(outPath).size;
+        } catch {
+          existingSize = 0;
+        }
+        if (existingSize !== offset) {
+          console.error(
+            chalk.red(
+              `Cannot resume: '${outPath}' is ${existingSize} bytes but offset is ${offset}. ` +
+                `Re-run with offset ${existingSize}, or remove the file to start fresh.`,
+            ),
+          );
+          return;
+        }
+      }
+
+      // Bound the transfer so a stalled/hostile node cannot hang the command
+      // indefinitely (mirrors addFileToBucket's upload timeout).
+      const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+      const stream = await ProviderInstance.downloadPersistentStorageFile(
+        this.oceanNodeUrl,
+        this.signer,
+        bucketId,
+        fileName,
+        offset,
+        signal,
+      );
+
+      // Stream to disk (persistent-storage files may be large). pipeline handles
+      // backpressure, propagates stream errors into this try/catch, and destroys
+      // both ends on failure. Append rather than truncate when resuming.
+      let received = 0;
+      const counted = (async function* () {
+        for await (const chunk of stream) {
+          received += chunk.length;
+          yield chunk;
+        }
+      })();
+      const out = fs.createWriteStream(
+        outPath,
+        offset > 0 ? { flags: "a" } : {},
+      );
+      await pipeline(counted, out, { signal });
+
+      console.log(
+        chalk.green(
+          `File '${fileName}' downloaded from bucket ${bucketId} (${received} bytes${
+            offset > 0 ? `, resumed from ${offset}` : ""
+          }): ${outPath}`,
+        ),
+      );
+    } catch (error) {
+      console.error(chalk.red("Error downloading file: "), error);
+      // A partial file is left in place so the download can be resumed; point
+      // the user at the right offset instead of letting it look complete.
+      try {
+        const base = path.basename(args[2] || "");
+        if (base && base !== "." && base !== "..") {
+          const outPath = path.join(args[3] || ".", base);
+          if (fs.existsSync(outPath)) {
+            const size = fs.statSync(outPath).size;
+            if (size > 0) {
+              console.error(
+                chalk.yellow(
+                  `Partial file kept (${size} bytes): ${outPath}. Resume with offset ${size}.`,
+                ),
+              );
+            }
+          }
+        }
+      } catch {
+        // best-effort hint only
+      }
     }
   }
 }

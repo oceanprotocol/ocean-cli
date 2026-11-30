@@ -111,6 +111,79 @@ describe("Ocean CLI Persistent Storage", function () {
     expect(output).to.include(fileName);
   });
 
+  it("Alice should download the file and get back the original bytes", async function () {
+    const downloadDir = path.join(projectRoot, "tmp-storage-download");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const downloadedPath = path.join(downloadDir, fileName);
+    try {
+      const output = await runCommand(
+        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
+      );
+      expect(output).to.match(/downloaded/i);
+      expect(fs.existsSync(downloadedPath)).to.equal(true);
+      const downloaded = fs.readFileSync(downloadedPath).toString("utf-8");
+      expect(downloaded).to.equal("hello from alice");
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  it("offset>0 resumes by appending the tail to an existing partial file", async function () {
+    // Exercises the flags:"a" append path: a partial file of exactly `offset`
+    // bytes already exists, and the range download must complete it.
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-offset");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const downloadedPath = path.join(downloadDir, fileName);
+    try {
+      // Pre-write the first 6 bytes ("hello "); offset 6 appends "from alice".
+      fs.writeFileSync(downloadedPath, "hello ");
+      const output = await runCommand(
+        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir} 6`,
+      );
+      expect(output).to.match(/downloaded/i);
+      expect(fs.existsSync(downloadedPath)).to.equal(true);
+      const downloaded = fs.readFileSync(downloadedPath).toString("utf-8");
+      expect(downloaded).to.equal("hello from alice");
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  it("offset 0 overwrites a stale same-named file", async function () {
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-overwrite");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const downloadedPath = path.join(downloadDir, fileName);
+    try {
+      fs.writeFileSync(downloadedPath, "STALE-GARBAGE-LONGER-THAN-THE-FILE");
+      const output = await runCommand(
+        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
+      );
+      expect(output).to.match(/downloaded/i);
+      const downloaded = fs.readFileSync(downloadedPath).toString("utf-8");
+      expect(downloaded).to.equal("hello from alice");
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  it("downloading a nonexistent file writes no output file", async function () {
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-missing");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const missingName = "does-not-exist.txt";
+    const downloadedPath = path.join(downloadDir, missingName);
+    try {
+      // The lib throws before any bytes are written; the CLI logs to stderr and
+      // exits 0, so stdout must not claim success and no file must appear.
+      const output = await runCommand(
+        `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
+      );
+      expect(output).to.not.match(/downloaded/i);
+      expect(fs.existsSync(downloadedPath)).to.equal(false);
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
   it("Alice should delete the file from the bucket", async function () {
     const output = await runCommand(
       `npm run cli deleteFile ${bucketId} ${fileName}`,

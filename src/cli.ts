@@ -177,6 +177,7 @@ const HELP_GROUPS: HelpGroup[] = [
       "listBuckets",
       "listFilesInBucket",
       "getFileObject",
+      "downloadBucketFile",
       "deleteFile",
     ],
   },
@@ -2637,6 +2638,26 @@ export async function createCLI() {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
       await commands.deleteFile([null, bucketId, fileName]);
+    });
+
+  program
+    .command("downloadBucketFile")
+    .alias("downloadFromBucket")
+    .description("Download a file from a persistent-storage bucket to disk")
+    .argument("<bucketId>", "Bucket id")
+    .argument("<fileName>", "File name")
+    .argument("[destPath]", "Destination directory (default: current dir)")
+    .argument("[offset]", "Byte offset to resume from (default: 0)")
+    .action(async (bucketId, fileName, destPath, offset) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.downloadBucketFile([
+        null,
+        bucketId,
+        fileName,
+        destPath,
+        offset,
+      ]);
     });
 
   program

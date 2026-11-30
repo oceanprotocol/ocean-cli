@@ -361,8 +361,14 @@ ocean-cli addFileToBucket <bucketId> ./file.csv [fileName] # name defaults to th
 ocean-cli listBuckets [--owner 0xOwner]                    # defaults to the signer
 ocean-cli listFilesInBucket <bucketId>
 ocean-cli getFileObject <bucketId> <fileName>              # file-object descriptor
+ocean-cli downloadBucketFile <bucketId> <fileName> [destPath] [offset]  # pull the file to disk; offset resumes/appends
 ocean-cli deleteFile <bucketId> <fileName>
 ```
+
+`downloadBucketFile` (alias `downloadFromBucket`) streams the file to
+`destPath` (default: current dir) under the file's basename. Pass `[offset]`
+(default `0`) to resume a partial download — the bytes from that offset are
+**appended** to any existing file.
 
 ### Auth tokens
 
@@ -387,7 +393,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 
 ## Command reference
 
-53 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
+54 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
 
 | Command | Aliases | Arguments | Options |
 | --- | --- | --- | --- |
@@ -442,6 +448,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `listBuckets` | | | `-o, --owner` |
 | `listFilesInBucket` | | `<bucketId>` | |
 | `getFileObject` | | `<bucketId> <fileName>` | |
+| `downloadBucketFile` (alias `downloadFromBucket`) | | `<bucketId> <fileName> [destPath] [offset]` | |
 | `deleteFile` | | `<bucketId> <fileName>` | |
 | `downloadNodeLogs` | | `[output] [last] [from] [to]` | `-o, --output`, `-l, --last`, `-f, --from`, `-t, --to`, `-m, --maxLogs` |
 

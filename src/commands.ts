@@ -4386,8 +4386,14 @@ export class Commands {
       }
 
       // Bound the transfer so a stalled/hostile node cannot hang the command
-      // indefinitely (mirrors addFileToBucket's upload timeout).
-      const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+      // indefinitely (mirrors addFileToBucket's upload timeout). The controller
+      // lets an output-side failure abort the provider read immediately, instead
+      // of leaving the node connection open until the timeout fires.
+      const abortController = new AbortController();
+      const signal = AbortSignal.any([
+        AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+        abortController.signal,
+      ]);
       const stream = await ProviderInstance.downloadPersistentStorageFile(
         this.oceanNodeUrl,
         this.signer,
@@ -4411,6 +4417,9 @@ export class Commands {
         outPath,
         offset > 0 ? { flags: "a" } : {},
       );
+      // If the write side fails (ENOSPC, etc.), abort the provider read at once
+      // rather than letting it run on until the timeout.
+      out.once("error", () => abortController.abort());
       await pipeline(counted, out, { signal });
 
       console.log(

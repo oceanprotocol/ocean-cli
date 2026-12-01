@@ -160,7 +160,7 @@ ocean-cli allowAlgo did:op:dataset did:op:algo               # dataset NFT owner
 ### Compute
 
 ```bash
-ocean-cli getComputeEnvironments [nodeUrlOrPeerId]           # alias getC2DEnvs; prints a payment summary per env
+ocean-cli getComputeEnvironments [nodeUrlOrPeerId]           # alias getC2DEnvs; prints a payment + host-port summary per env
 ocean-cli searchComputeResources --cpu 4 --ram 16 --paid --chain 8996 --order-by price   # alias findComputeNodes
 ocean-cli startCompute --accept true -- did1,did2 algoDid env1 3600 0xPaymentToken '[{"id":"cpu","amount":1}]'
 ocean-cli startFreeCompute did1,did2 algoDid env1
@@ -214,6 +214,7 @@ ocean-cli authorizeEscrow 0x<token> 0x<envConsumerAddress> 100 90000 100
 # From an operator template, or your own image (tag goes in --tag, not --image)
 ocean-cli startService <envId> 3600 0x<token> --template jupyter-cpu --user-data '{"JUPYTER_TOKEN":"secret"}'
 ocean-cli startService <envId> 3600 0x<token> --image nginxinc/nginx-unprivileged --tag alpine --ports 8080
+ocean-cli startService <envId> 3600 0x<token> --image myrepo/app --ports 8888,8080:30010   # pin host port 30010
 
 ocean-cli getServiceStatus <serviceId>                     # alias myServices; YOUR services, full detail
 ocean-cli getServices --status 40                          # alias listServices; ALL owners on the node
@@ -221,6 +222,8 @@ ocean-cli serviceLogs <serviceId> --since 10m              # alias computeServic
 ocean-cli extendService <serviceId> 1800 --accept true
 ocean-cli restartService <serviceId>                       # reuse stored spec
 ocean-cli restartService <serviceId> --image myrepo/algo --tag v2   # rebuild on a new image
+ocean-cli restartService <serviceId> --ports 8080:30011             # re-pin exposed ports
+ocean-cli restartService <serviceId> --ports none                   # clear all ports
 ocean-cli stopService <serviceId>
 ```
 
@@ -229,9 +232,10 @@ ocean-cli stopService <serviceId>
 - Escrow shortfalls do not fail the HTTP call; they surface as the job ending in `Error`. The CLI pre-verifies funds and authorization and aborts with the exact remediation commands.
 - Image spec: at most one of `--tag`, `--checksum`, `--dockerfile`. Keep the tag out of `--image`, otherwise the node builds an invalid `image:tag:latest`.
 - Containers run with `CapDrop ALL` and cannot bind ports below 1024; listen on a high port such as 8080.
+- `--ports` takes `container[:hostPort]` tokens, comma-separated (e.g. `8888,8080:30010`). A bare port auto-allocates its host port; `container:hostPort` pins it. Note the order is `container:host` — the reverse of Docker's `-p host:container` — to match the node's `{containerPort, hostPort}` field order. A node that supports Service-on-Demand advertises the valid host-port range and the ports already in use under `getComputeEnvironments` (`host ports: …`); pick any in-range port not listed as in use. `getServiceStatus` shows the resolved host port on each endpoint line and a `requested host ports:` line confirming the pins. Older nodes ignore pins silently.
 - `--user-data` is a JSON object of container env vars, encrypted to the node's key. Values are never logged.
 - `getServiceStatus` shows your services in full; `getServices` lists all owners' services with the image spec stripped and supports `--status`, `--include-all`, `--from`.
-- `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping ports, expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears).
+- `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears). `--ports` **replaces** the exposed ports (`container[:hostPort]`, comma-separated); `--ports ''` or `--ports none` clears all ports, and omitting `--ports` keeps the current ones. A port change applies independently of the REUSE/RESPEC rule, like `--cmd`. `exposedPorts` is never sent on restart.
 
 ### Start from a JSON file
 
@@ -298,7 +302,7 @@ and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subs
 | `additionalDockerFiles` | string (path) or object | no | Path: file must exist. Object: `{filename: content}` strings |
 | `cmd` | array of strings | no | |
 | `entrypoint` | array of strings | no | |
-| `ports` | array of numbers | no | Each an integer 1-65535 |
+| `ports` | array | no | Each a port number (auto-allocate) or `{"containerPort": n, "hostPort"?: m}` (pin); mix allowed; ports integers 1-65535 |
 | `resources` | array | no | Same entry rules as `startCompute` |
 | `userData` | object | no | Not together with `userDataFile` |
 | `userDataFile` | string (path) | no | File must exist |
@@ -420,7 +424,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `getServices` | `listServices` | `[node]` | `-n, --node`, `--status`, `--include-all`, `--from`, `-v, --verbose` |
 | `serviceLogs` | `computeServiceLogs` | `[serviceId]` | `-s, --service`, `--since` |
 | `extendService` | | `[serviceId] [additionalDuration] [paymentToken]` | `-s, --service`, `--duration`, `-t, --token`, `--accept`, `--chainId`, `--subsidyProviders` |
-| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--wait`, `--timeout` |
+| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `-p, --ports`, `--wait`, `--timeout` |
 | `stopService` | | `[serviceId]` | `-s, --service` |
 | `mintOcean` | | | `-t, --token`, `--chainId` |
 | `generateAuthToken` | | | |

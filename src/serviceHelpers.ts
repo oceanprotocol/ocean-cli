@@ -528,12 +528,24 @@ export function printServiceJob(
   if (job.endpoints?.length) {
     console.log("  endpoints:");
     for (const ep of job.endpoints) {
+      const hostPart = ep.hostPort ? ` → host port ${ep.hostPort}` : "";
       console.log(
-        `    → ${chalk.green(ep.url)}   (container port ${ep.containerPort})`,
+        `    → ${chalk.green(ep.url)}   (container port ${ep.containerPort}${hostPart})`,
       );
     }
   } else {
     console.log("  endpoints: (not yet assigned — poll getServiceStatus)");
+  }
+
+  // Pinned host ports the node reserved, keyed by containerPort-as-string
+  // (auto-allocated ports are absent). Lets the user confirm a pin took effect.
+  if (
+    job.requestedHostPorts &&
+    Object.keys(job.requestedHostPorts).length > 0
+  ) {
+    console.log(
+      `  requested host ports: ${JSON.stringify(job.requestedHostPorts)}`,
+    );
   }
 
   const p = job.payment ?? {};

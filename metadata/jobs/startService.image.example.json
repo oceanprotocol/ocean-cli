@@ -4,7 +4,7 @@
   "paymentToken": "0x0000000000000000000000000000000000000001",
   "image": "nginxinc/nginx-unprivileged",
   "tag": "alpine",
-  "ports": [8080],
+  "ports": [8888, { "containerPort": 8080, "hostPort": 30010 }],
   "chainId": 8996,
   "accept": false
 }

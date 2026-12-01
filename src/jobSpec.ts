@@ -2,6 +2,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { ethers } from "ethers";
+import { ServicePortRequest } from "@oceanprotocol/lib";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -49,7 +50,7 @@ export interface ServiceSpec {
   additionalDockerFiles?: string | Record<string, string>;
   cmd?: string[];
   entrypoint?: string[];
-  ports?: number[];
+  ports?: ServicePortRequest[];
   resources?: ResourceRequest[];
   userData?: Record<string, unknown>;
   userDataFile?: string;
@@ -90,7 +91,7 @@ export interface ServiceFileInputs {
   additionalDockerFiles?: Record<string, string>;
   cmd?: string[];
   entrypoint?: string[];
-  ports?: number[];
+  ports?: ServicePortRequest[];
   resources?: string;
   userDataInline?: string;
   userDataFilePath?: string;
@@ -606,6 +607,85 @@ export function validateComputeSpec(
     : { value: spec, errors: [] };
 }
 
+// Normalise a `ports` value (a service spec's) into ServicePortRequest[], accepting
+// the legacy number form (auto-allocate), the object form {containerPort, hostPort?}
+// (pin), or a mix. Collects every problem onto `f` (unknown keys, bad/duplicate
+// ports) rather than throwing, matching the rest of the validator; returns undefined
+// when anything was wrong so the caller does not surface a partial list. Kept in step
+// with parseServicePorts in cli.ts (same range + duplicate-containerPort rules).
+function normalizeServicePorts(
+  p: unknown,
+  f: Fields,
+): ServicePortRequest[] | undefined {
+  if (!Array.isArray(p)) {
+    f.err("ports", `must be an array of ports (got ${typeName(p)})`);
+    return undefined;
+  }
+  const out: ServicePortRequest[] = [];
+  const seenContainer = new Set<number>();
+  let ok = true;
+  const inRange = (n: unknown): n is number =>
+    typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 65535;
+  const noteDuplicate = (cp: number, i: number) => {
+    if (seenContainer.has(cp)) {
+      f.err(`ports[${i}]`, `duplicate containerPort ${cp}`);
+      ok = false;
+      return;
+    }
+    seenContainer.add(cp);
+  };
+  p.forEach((item, i) => {
+    if (typeof item === "number") {
+      if (!inRange(item)) {
+        f.err(`ports[${i}]`, "must be an integer 1-65535");
+        ok = false;
+      } else {
+        noteDuplicate(item, i);
+        out.push({ containerPort: item });
+      }
+    } else if (isPlainObject(item)) {
+      const cp = item.containerPort;
+      const hp = item.hostPort;
+      let itemOk = true;
+      // Reject typo'd / stray keys — a silently-dropped `hostport` pin is exactly
+      // the failure this feature exists to prevent (and the file contract is
+      // "unknown keys rejected").
+      for (const k of Object.keys(item)) {
+        if (k !== "containerPort" && k !== "hostPort") {
+          f.err(`ports[${i}].${k}`, "unknown key");
+          ok = false;
+          itemOk = false;
+        }
+      }
+      if (!inRange(cp)) {
+        f.err(`ports[${i}].containerPort`, "must be an integer 1-65535");
+        ok = false;
+        itemOk = false;
+      }
+      if (hp !== undefined && !inRange(hp)) {
+        f.err(`ports[${i}].hostPort`, "must be an integer 1-65535");
+        ok = false;
+        itemOk = false;
+      }
+      if (itemOk) {
+        noteDuplicate(cp as number, i);
+        out.push(
+          hp === undefined
+            ? { containerPort: cp as number }
+            : { containerPort: cp as number, hostPort: hp as number },
+        );
+      }
+    } else {
+      f.err(
+        `ports[${i}]`,
+        "must be a port number or {containerPort, hostPort?}",
+      );
+      ok = false;
+    }
+  });
+  return ok ? out : undefined;
+}
+
 export function validateServiceSpec(
   raw: Record<string, unknown>,
   opts: { baseDir: string },
@@ -669,27 +749,9 @@ export function validateServiceSpec(
     }
   }
 
-  let ports: number[] | undefined;
-  const p = f.get("ports");
-  if (p !== undefined) {
-    if (!Array.isArray(p)) {
-      f.err("ports", `must be an array of port numbers (got ${typeName(p)})`);
-    } else {
-      let ok = true;
-      p.forEach((item, i) => {
-        if (
-          typeof item !== "number" ||
-          !Number.isInteger(item) ||
-          item < 1 ||
-          item > 65535
-        ) {
-          f.err(`ports[${i}]`, "must be an integer 1-65535");
-          ok = false;
-        }
-      });
-      if (ok) ports = p as number[];
-    }
-  }
+  const rawPorts = f.get("ports");
+  const ports =
+    rawPorts === undefined ? undefined : normalizeServicePorts(rawPorts, f);
 
   const userData = f.object("userData");
   const userDataFile = f.file("userDataFile", opts.baseDir);

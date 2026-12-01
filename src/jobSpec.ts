@@ -623,6 +623,7 @@ function normalizeServicePorts(
   }
   const out: ServicePortRequest[] = [];
   const seenContainer = new Set<number>();
+  const seenHost = new Set<number>();
   let ok = true;
   const inRange = (n: unknown): n is number =>
     typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 65535;
@@ -633,6 +634,17 @@ function normalizeServicePorts(
       return;
     }
     seenContainer.add(cp);
+  };
+  // Two container ports pinned to the same host port can never both bind; the node
+  // rejects it, but catch it here so --from-json matches the --ports flag. Only
+  // valid, in-range host ports reach this; entries without a hostPort are untouched.
+  const noteDuplicateHost = (hp: number, i: number) => {
+    if (seenHost.has(hp)) {
+      f.err(`ports[${i}].hostPort`, `duplicate hostPort ${hp}`);
+      ok = false;
+      return;
+    }
+    seenHost.add(hp);
   };
   p.forEach((item, i) => {
     if (typeof item === "number") {
@@ -669,6 +681,7 @@ function normalizeServicePorts(
       }
       if (itemOk) {
         noteDuplicate(cp as number, i);
+        if (hp !== undefined) noteDuplicateHost(hp as number, i);
         out.push(
           hp === undefined
             ? { containerPort: cp as number }

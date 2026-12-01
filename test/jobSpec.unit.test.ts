@@ -399,6 +399,19 @@ describe("jobSpec", function () {
       expect(msgOf(r, "ports[1]")).to.contain("duplicate");
     });
 
+    it("35g2 duplicate hostPort rejected (consistent with --ports)", () => {
+      const r = v(
+        base({
+          ports: [
+            { containerPort: 8080, hostPort: 30010 },
+            { containerPort: 9090, hostPort: 30010 },
+          ],
+        }),
+      );
+      expect(paths(r)).to.include("ports[1].hostPort");
+      expect(msgOf(r, "ports[1].hostPort")).to.contain("duplicate");
+    });
+
     it("35h unknown key inside a ports object rejected (dropped-pin typo)", () => {
       const r = v(base({ ports: [{ containerPort: 8080, hostport: 30010 }] }));
       expect(paths(r)).to.include("ports[0].hostport");

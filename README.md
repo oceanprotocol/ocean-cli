@@ -408,11 +408,49 @@ the printed claims as untrusted.
 
 ### Admin
 
+Admin commands act on the Ocean Node itself (not on assets). They work on both transports (HTTP and P2P).
+
+**Who is an admin.** Every admin command is **signed by your wallet** (`PRIVATE_KEY` / `MNEMONIC`); auth tokens are **not** accepted. The node authorizes the signing address if it is listed in the node's `ALLOWED_ADMINS`, or holds a token on one of the node's `ALLOWED_ADMINS_LIST` access-list contracts (checked on-chain). The CLI runs a pre-flight check against the node's public status before every signed admin call: it stops locally if you are definitely not an admin, and warns (but still tries) if authorization can only be decided on-chain via an access list. The chain the CLI signs on is irrelevant to admin auth.
+
 ```bash
-ocean-cli downloadNodeLogs ./logs 24                       # or --output ./logs --last 24
+# Status (public; no admin needed)
+ocean-cli getNodeStatus                                    # alias: nodeStatus
+ocean-cli getNodeStatus --detailed                         # drain state, C2D clusters
+
+# Logs
+ocean-cli downloadNodeLogs ./logs --last 24                # or: ./logs 24
+ocean-cli downloadNodeLogs ./logs --from 1700000000000 --to 1700086400000 \
+  --module http --level error --page 1                     # filters + pagination
+ocean-cli downloadNodeLogs ./logs --all                    # fetch every page
+ocean-cli getNodeLog --id <logId>                          # one entry by id
+
+# Maintenance (drain) mode
+ocean-cli setMaintenance on                                # alias: maintenance; also: --enabled true
+ocean-cli setMaintenance off
+
+# Node config (private key is masked in the output)
+ocean-cli getNodeConfig ./node-config.json                 # alias: fetchConfig; omit file to print
+ocean-cli setNodeConfig --set httpPort=9000 --accept true  # alias: pushConfig
+
+# Indexer
+ocean-cli reindexTx 8996 0x<64-hex-tx-hash>
+ocean-cli reindexChain 8996 --accept true                  # optional [block]; omit = deployment block
+ocean-cli indexer stop 8996 --accept true                  # or: indexer start 8996 (omit chain = all)
+
+# Compute jobs / funds / lifecycle (destructive — confirm or pass --accept true)
+ocean-cli adminStopJob <clusterHash>-<jobId> --accept true
+ocean-cli collectFees 8996 0x<token> 0x<destination> 0.5 --accept true
+ocean-cli stopNode --accept true
 ```
 
-Writes `<output>/logs.json`. Use either `--last` (hours from now) or `--from` / `--to` (epoch ms); `--maxLogs` defaults to 100 (max 1000). Requires admin privileges on the node.
+Notes and warnings:
+
+- `downloadNodeLogs` writes `<output>/logs.json` (the directory is created if missing). Use **either** `--last` (hours from now) **or** `--from`/`--to` (epoch ms); `--maxLogs` defaults to 100 (max 1000). `--all` pages through everything; `--page` fetches one page.
+- `setMaintenance on` rejects **new** compute/service requests while letting running jobs finish; a `MAINTENANCE_MODE` env var on the node overrides this at the node's next boot.
+- `setNodeConfig` **shallow-merges** the top-level keys you send over the node's config file — each key you pass **replaces that key as a whole**. There is no server-side undo, so a bad value (e.g. `supportedNetworks`) can break the node. A `keys` object from `getNodeConfig` holds a *masked* private key and is dropped unless you pass `--allowKeys true`.
+- `collectFees` moves the **node wallet's** funds. There is no default destination and the amount is never defaulted: **omitting the amount sweeps the whole balance** of that token (use the zero address for the native token). It asks for confirmation.
+- `stopNode` stops the node process; it only comes back if a supervisor (docker restart policy, systemd) restarts it.
+- Destructive commands (`stopNode`, `collectFees`, `setNodeConfig`, `reindexChain`, `adminStopJob`, `indexer stop`) prompt for confirmation; pass `--accept true` to skip it (required when there is no TTY).
 
 ### Development and testing helpers
 
@@ -422,7 +460,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 
 ## Command reference
 
-53 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
+64 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
 
 | Command | Aliases | Arguments | Options |
 | --- | --- | --- | --- |
@@ -481,7 +519,18 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `listFilesInBucket` | | `<bucketId>` | |
 | `getFileObject` | | `<bucketId> <fileName>` | |
 | `deleteFile` | | `<bucketId> <fileName>` | |
-| `downloadNodeLogs` | | `[output] [last] [from] [to]` | `-o, --output`, `-l, --last`, `-f, --from`, `-t, --to`, `-m, --maxLogs` |
+| `getNodeStatus` | `nodeStatus` | | `-d, --detailed` |
+| `setMaintenance` | `maintenance` | `[state]` | `-e, --enabled` |
+| `downloadNodeLogs` | | `[output] [last] [from] [to] [maxLogs]` | `-o, --output`, `-l, --last`, `-f, --from`, `-t, --to`, `-m, --maxLogs`, `--module`, `--level`, `--page`, `--all` |
+| `getNodeLog` | | `[logId]` | `-i, --id` |
+| `getNodeConfig` | `fetchConfig` | `[file]` | `-f, --file` |
+| `setNodeConfig` | `pushConfig` | `[file]` | `-f, --file`, `-s, --set`, `--allowKeys`, `--accept` |
+| `reindexTx` | | `[chainId] [txId]` | `-c, --chainId`, `-t, --tx` |
+| `reindexChain` | | `[chainId] [block]` | `-c, --chainId`, `-b, --block`, `--accept` |
+| `indexer` | | `[action] [chainId]` | `-a, --action`, `-c, --chainId`, `--accept` |
+| `adminStopJob` | | `[jobId]` | `-j, --job`, `--accept` |
+| `collectFees` | | `[chainId] [token] [destination] [amount]` | `-c, --chainId`, `-t, --token`, `--to`, `-a, --amount`, `--accept` |
+| `stopNode` | | | `--accept` |
 
 ## Sample metadata files
 

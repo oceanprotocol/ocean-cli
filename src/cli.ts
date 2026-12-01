@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { Commands } from "./commands.js";
+import * as admin from "./adminCommands.js";
 import fs from "fs";
 import { createRequire } from "module";
 import chalk from "chalk";
@@ -193,7 +194,23 @@ const HELP_GROUPS: HelpGroup[] = [
       "deleteFile",
     ],
   },
-  { heading: "Admin", commands: ["downloadNodeLogs"] },
+  {
+    heading: "Admin",
+    commands: [
+      "getNodeStatus",
+      "setMaintenance",
+      "downloadNodeLogs",
+      "getNodeLog",
+      "getNodeConfig",
+      "setNodeConfig",
+      "reindexTx",
+      "reindexChain",
+      "indexer",
+      "adminStopJob",
+      "collectFees",
+      "stopNode",
+    ],
+  },
 ];
 
 // Every command name mentioned across all groups/subgroups, in listing order.
@@ -2661,7 +2678,7 @@ export async function createCLI() {
 
   program
     .command("downloadNodeLogs")
-    .description("Download logs from a node as an admin")
+    .description("Admin: download node logs to <output>/logs.json")
     .argument("[output]", "Output directory to save the logs")
     .argument(
       "[last]",
@@ -2684,22 +2701,222 @@ export async function createCLI() {
       "-m, --maxLogs [maxLogs]",
       "Maximum number of logs to retrieve (default: 100, max: 1000)",
     )
+    .option("--module <name>", "Filter by module name")
+    .option("--level <level>", "Filter by log level")
+    .option("--page <n>", "1-based page number")
+    .option("--all", "Fetch every page (cannot be combined with --page)")
     .action(async (output, last, from, to, maxLogs, options) => {
-      const outputDir = options.output || output;
-      if (!outputDir) {
-        throw new Error(
-          "An output directory is required. Pass it positionally or with --output.",
-        );
-      }
-      const { signer, chainId } = await initializeSigner();
-      const commands = new Commands(signer, chainId);
-      await commands.downloadNodeLogs([
-        outputDir,
-        options.last || last,
-        options.from || from,
-        options.to || to,
-        options.maxLogs || maxLogs,
-      ]);
+      const { signer } = await initializeSigner();
+      await admin.downloadNodeLogs(getCurrentNodeUrl(), signer, {
+        output: options.output || output,
+        last: options.last || last,
+        from: options.from || from,
+        to: options.to || to,
+        maxLogs: options.maxLogs || maxLogs,
+        module: options.module,
+        level: options.level,
+        page: options.page,
+        all: options.all,
+      });
+    });
+
+  program
+    .command("getNodeLog")
+    .description("Admin: fetch a single node log entry by id")
+    .argument("[logId]", "Log id")
+    .option("-i, --id <logId>", "Log id")
+    .action(async (logId, options) => {
+      const { signer } = await initializeSigner();
+      await admin.getNodeLog(getCurrentNodeUrl(), signer, {
+        id: options.id || logId,
+      });
+    });
+
+  program
+    .command("getNodeStatus")
+    .alias("nodeStatus")
+    .description("Show node status (maintenance, chains, admins)")
+    .option("-d, --detailed", "Include detailed status (drain, C2D clusters)")
+    .action(async (options) => {
+      const { signer } = await initializeSigner();
+      await admin.getNodeStatus(getCurrentNodeUrl(), signer, {
+        detailed: options.detailed,
+      });
+    });
+
+  program
+    .command("setMaintenance")
+    .alias("maintenance")
+    .description("Admin: turn node maintenance (drain) mode on or off")
+    .argument("[state]", 'Maintenance state ("on" or "off")')
+    .option("-e, --enabled <true|false>", "Maintenance state")
+    .action(async (state, options) => {
+      const { signer } = await initializeSigner();
+      await admin.setMaintenance(getCurrentNodeUrl(), signer, {
+        state: options.enabled || state,
+      });
+    });
+
+  program
+    .command("getNodeConfig")
+    .alias("fetchConfig")
+    .description("Admin: fetch the node config (private key masked)")
+    .argument("[file]", "Write the config to this file instead of stdout")
+    .option("-f, --file <path>", "Write the config to this file")
+    .action(async (file, options) => {
+      const { signer } = await initializeSigner();
+      await admin.getNodeConfig(getCurrentNodeUrl(), signer, {
+        file: options.file || file,
+      });
+    });
+
+  program
+    .command("setNodeConfig")
+    .alias("pushConfig")
+    .description("Admin: shallow-merge top-level keys into the node config")
+    .argument("[file]", "Config JSON file to merge")
+    .option("-f, --file <path>", "Config JSON file to merge")
+    .option(
+      "-s, --set <key=value>",
+      "Set one top-level key (repeatable); value is parsed as JSON then raw string",
+      (v: string, acc: string[]) => [...acc, v],
+      [],
+    )
+    .option(
+      "--allowKeys [boolean]",
+      "Allow sending the masked 'keys' object (true/false)",
+      toBoolean,
+    )
+    .option(
+      "--accept [boolean]",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (file, options) => {
+      const { signer } = await initializeSigner();
+      await admin.setNodeConfig(getCurrentNodeUrl(), signer, {
+        file: options.file || file,
+        set: options.set,
+        allowKeys: options.allowKeys,
+        accept: options.accept,
+      });
+    });
+
+  program
+    .command("stopNode")
+    .description("Admin: stop the node process")
+    .option(
+      "--accept [boolean]",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (options) => {
+      const { signer } = await initializeSigner();
+      await admin.stopNode(getCurrentNodeUrl(), signer, {
+        accept: options.accept,
+      });
+    });
+
+  program
+    .command("adminStopJob")
+    .description("Admin: stop any compute job regardless of owner")
+    .argument("[jobId]", "Job id as <clusterHash>-<jobId>")
+    .option("-j, --job <jobId>", "Job id as <clusterHash>-<jobId>")
+    .option(
+      "--accept [boolean]",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (jobId, options) => {
+      const { signer } = await initializeSigner();
+      await admin.adminStopJob(getCurrentNodeUrl(), signer, {
+        job: options.job || jobId,
+        accept: options.accept,
+      });
+    });
+
+  program
+    .command("reindexTx")
+    .description("Admin: reindex a single transaction on the node")
+    .argument("[chainId]", "Chain id of the transaction")
+    .argument("[txId]", "Transaction hash (0x + 64 hex)")
+    .option("-c, --chainId <chainId>", "Chain id of the transaction")
+    .option("-t, --tx <txId>", "Transaction hash (0x + 64 hex)")
+    .action(async (chainId, txId, options) => {
+      const { signer } = await initializeSigner();
+      await admin.reindexTx(getCurrentNodeUrl(), signer, {
+        chainId: options.chainId || chainId,
+        tx: options.tx || txId,
+      });
+    });
+
+  program
+    .command("reindexChain")
+    .description("Admin: reset and reindex a whole chain on the node")
+    .argument("[chainId]", "Chain id to reindex")
+    .argument("[block]", "Block to reindex from (omit = deployment block)")
+    .option("-c, --chainId <chainId>", "Chain id to reindex")
+    .option("-b, --block <block>", "Block to reindex from")
+    .option(
+      "--accept [boolean]",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (chainId, block, options) => {
+      const { signer } = await initializeSigner();
+      await admin.reindexChain(getCurrentNodeUrl(), signer, {
+        chainId: options.chainId || chainId,
+        block: options.block || block,
+        accept: options.accept,
+      });
+    });
+
+  program
+    .command("indexer")
+    .description("Admin: start or stop the node indexer thread")
+    .argument("[action]", "start or stop")
+    .argument("[chainId]", "Chain id (omit = all chains)")
+    .option("-a, --action <start|stop>", "start or stop")
+    .option("-c, --chainId <chainId>", "Chain id (omit = all chains)")
+    .option(
+      "--accept [boolean]",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (action, chainId, options) => {
+      const { signer } = await initializeSigner();
+      await admin.indexer(getCurrentNodeUrl(), signer, {
+        action: options.action || action,
+        chainId: options.chainId || chainId,
+        accept: options.accept,
+      });
+    });
+
+  program
+    .command("collectFees")
+    .description("Admin: transfer collected fees from the node wallet")
+    .argument("[chainId]", "Chain id")
+    .argument("[token]", "Token address (zero address = native)")
+    .argument("[destination]", "Destination address")
+    .argument("[amount]", "Amount in human units (omit = sweep whole balance)")
+    .option("-c, --chainId <chainId>", "Chain id")
+    .option("-t, --token <address>", "Token address (zero address = native)")
+    .option("--to <address>", "Destination address")
+    .option("-a, --amount <amount>", "Amount in human units")
+    .option(
+      "--accept [boolean]",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (chainId, token, destination, amount, options) => {
+      const { signer } = await initializeSigner();
+      await admin.collectFees(getCurrentNodeUrl(), signer, {
+        chainId: options.chainId || chainId,
+        token: options.token || token,
+        to: options.to || destination,
+        amount: options.amount || amount,
+        accept: options.accept,
+      });
     });
 
   program

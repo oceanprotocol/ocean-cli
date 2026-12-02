@@ -51,9 +51,20 @@ import {
 import {
   loadComputeSpec,
   loadServiceSpec,
+  loadServiceOverrides,
+  expandHome,
   ComputeFileInputs,
   ServiceFileInputs,
 } from "./jobSpec.js";
+import path from "path";
+import { ethers } from "ethers";
+import {
+  TEMPLATE_ID_PATTERN,
+  mergeUserData,
+  parseJsonObjectArg,
+  parseSetPairs,
+  readJsonObjectFile,
+} from "./templateHelpers.js";
 
 // Commands usable before any Ocean Node is selected. Everything else is refused by the
 // preAction gate below until `setNode` succeeds. Canonical names only — aliases
@@ -130,6 +141,9 @@ const HELP_GROUPS: HelpGroup[] = [
         subheading: "Services on demand",
         commands: [
           "getServiceTemplates",
+          "getServiceTemplate",
+          "startTemplate",
+          "saveTemplate",
           "startService",
           "getServiceStatus",
           "getServices",
@@ -307,6 +321,93 @@ function parsePorts(value: string): number[] {
       }
       return n;
     });
+}
+
+// Parse a --resources value into [{id, amount}], with the same rule Commands.startService uses.
+function parseResourcesOption(value: string): { id: string; amount: number }[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(
+      '--resources must be a JSON array, e.g. \'[{"id":"cpu","amount":2}]\'',
+    );
+  }
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.every(
+      (r) =>
+        r &&
+        typeof r.id === "string" &&
+        typeof r.amount === "number" &&
+        Number.isFinite(r.amount) &&
+        r.amount >= 0,
+    )
+  ) {
+    throw new Error(
+      "--resources must be a JSON array of {id, amount} with a finite amount >= 0",
+    );
+  }
+  return parsed;
+}
+
+// The values startTemplate and saveTemplate share. Everything here is offline and throws a
+// plain Error on bad input, so nothing reaches the network with a malformed request.
+function collectTemplateInputs(
+  options: {
+    env?: string;
+    duration?: number;
+    token?: string;
+    resources?: string;
+    set?: string[];
+    userData?: string;
+    userDataFile?: string;
+    outputBucket?: string;
+    chainId?: string;
+  },
+  file?: ServiceFileInputs,
+) {
+  if (options.duration !== undefined) {
+    if (!Number.isInteger(options.duration) || options.duration <= 0) {
+      throw new Error(
+        "--duration must be a positive integer number of seconds.",
+      );
+    }
+  }
+  if (options.token !== undefined && !ethers.isAddress(options.token)) {
+    throw new Error("--token must be a valid EVM address.");
+  }
+  const fileUserData = file?.userDataInline
+    ? parseJsonObjectArg("userData", file.userDataInline)
+    : file?.userDataFilePath
+      ? readJsonObjectFile("userDataFile", file.userDataFilePath)
+      : undefined;
+  const userData = mergeUserData(
+    fileUserData,
+    options.userDataFile
+      ? readJsonObjectFile("--user-data-file", options.userDataFile)
+      : undefined,
+    options.userData
+      ? parseJsonObjectArg("--user-data", options.userData)
+      : undefined,
+    parseSetPairs(options.set),
+  );
+  const resourcesText = options.resources ?? file?.resources;
+  // An explicit --env (or params `env`) is a hard choice; the ambient setNodeEnv default is only
+  // a preference that falls back to automatic selection when it does not fit (see D5).
+  const explicitEnv = options.env || file?.envId || undefined;
+  const envId = explicitEnv || getCurrentEnvId() || undefined;
+  return {
+    // "" / 0 from a partial file mean "not given".
+    envId,
+    envIsDefault: !explicitEnv && !!envId,
+    duration: options.duration ?? (file?.duration || undefined),
+    paymentToken: options.token || file?.paymentToken || undefined,
+    resources: resourcesText ? parseResourcesOption(resourcesText) : undefined,
+    userData,
+    outputBucketId: options.outputBucket ?? file?.outputBucketId,
+    chainFlag: options.chainId ?? file?.chainId,
+  };
 }
 
 const FROM_JSON_DESCRIPTION =
@@ -1626,10 +1727,256 @@ export async function createCLI() {
       "Optional Ocean Node URL or peer id to query (defaults to NODE_URL)",
     )
     .option("-n, --node <node>", "Ocean Node URL or peer id to query")
+    .option(
+      "--category <category>",
+      "Only this category: image, video, llm, serving, notebook, embeddings, app, other",
+    )
+    .option("--kind <kind>", "Only this kind: service, bundle, curated")
+    .option("--all", "Include unlisted templates")
+    .option(
+      "--raw",
+      "Also print the full JSON as a last line 'Service templates: [...]' (large)",
+    )
     .action(async (node, options) => {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.getServiceTemplates(options.node || node);
+      await commands.getServiceTemplates(options.node || node, {
+        category: options.category,
+        kind: options.kind,
+        includeUnlisted: options.all === true,
+        raw: options.raw === true,
+      });
+    });
+
+  // getServiceTemplate command (one template, full detail)
+  program
+    .command("getServiceTemplate")
+    .alias("serviceTemplate")
+    .alias("showTemplate")
+    .description("Shows every detail of one Service-on-Demand template")
+    .argument("<templateId>", "Template id (see getServiceTemplates)")
+    .option("-n, --node <node>", "Ocean Node URL or peer id to query")
+    .option("--full", "Print the complete command and Dockerfile")
+    .action(async (templateId, options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.getServiceTemplate(
+        templateId,
+        options.node,
+        options.full === true,
+      );
+    });
+
+  // startTemplate command: start a node template with everything else resolved automatically
+  program
+    .command("startTemplate")
+    .alias("runTemplate")
+    .description(
+      "Starts an on-demand service from a node template; environment, token, duration and resources are chosen automatically unless given",
+    )
+    .argument("<templateId>", "Template id (see getServiceTemplates)")
+    .argument(
+      "[params]",
+      "Optional overrides: an inline JSON object, or a path to a JSON file (same keys as a startService --from-json file, all optional)",
+    )
+    .option(
+      "-e, --env <computeEnvId>",
+      "Compute environment ID (default: the setNodeEnv one, else the cheapest that fits)",
+    )
+    .option(
+      "-d, --duration <seconds>",
+      "Duration in seconds (default 3600)",
+      parseInt,
+    )
+    .option(
+      "-t, --token <paymentToken>",
+      "Payment token address (default: the environment's only token on the payment chain)",
+    )
+    .option(
+      "-r, --resources <resources>",
+      'Stringified JSON [{"id":"cpu","amount":1},...]; default: planned from the template',
+    )
+    .option(
+      "-s, --set <KEY=VALUE>",
+      "Set a template variable (repeatable); wins over --user-data",
+      collectResource,
+      [],
+    )
+    .option(
+      "-u, --user-data <json>",
+      "JSON object of template variables (encrypted to the node; never logged)",
+    )
+    .option(
+      "--user-data-file <path>",
+      "Path to JSON file with template variables",
+    )
+    .option(
+      "--output-bucket <bucketId>",
+      "Persistent-storage bucket mounted at /data/outputs",
+    )
+    .option(
+      "--dry-run",
+      "Print the resolved plan and estimated cost, then stop",
+    )
+    .option(
+      "--accept [boolean]",
+      "Auto-confirm payment (true/false)",
+      toBoolean,
+    )
+    .option(
+      "--wait [boolean]",
+      "Poll until Running or failure (default true)",
+      toBoolean,
+      true,
+    )
+    .option(
+      "--timeout <seconds>",
+      "Max seconds to wait for Running (default 600)",
+      parseInt,
+    )
+    .option(
+      "--chainId <chainId>",
+      "Payment/escrow chain (default: active chain); must be one the env prices on",
+    )
+    .option(
+      "--subsidyProviders <list>",
+      "Subsidy provider contract addresses (comma-separated) to claim against. Omit for node defaults; 'none' (or empty) for no subsidy.",
+    )
+    .action(async (templateId, params, options, command) => {
+      // 1. Everything offline first. All of this throws a plain Error on bad input.
+      const file = params ? loadServiceOverrides(params) : undefined;
+      if (
+        file &&
+        (file.templateId ||
+          file.image ||
+          file.tag ||
+          file.checksum ||
+          file.dockerfilePath ||
+          file.additionalDockerFilesPath ||
+          file.additionalDockerFiles)
+      ) {
+        throw new Error(
+          "startTemplate takes the image from the template: remove template / image / tag / checksum / dockerfile / additionalDockerFiles from the parameters, or use startService.",
+        );
+      }
+      const inputs = collectTemplateInputs(options, file);
+      const subsidyProviders =
+        options.subsidyProviders !== undefined
+          ? parseSubsidyProviders(options.subsidyProviders)
+          : file?.subsidyProviders;
+      // --wait has a Commander default (true): only let it beat the file when typed.
+      const waitFromCli = command.getOptionValueSource("wait") === "cli";
+
+      // 2. Signer + payment chain.
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      const paymentChainId = await routeExplicit(commands, inputs.chainFlag);
+      if (paymentChainId === null) return;
+
+      // 3. Resolve against the node and start.
+      // parseInt gives NaN for a non-numeric --timeout; treat that as "not given".
+      const cliTimeout = Number.isFinite(options.timeout)
+        ? options.timeout
+        : undefined;
+      await commands.startTemplate({
+        templateId,
+        chainId: paymentChainId,
+        envId: inputs.envId,
+        envIsDefault: inputs.envIsDefault,
+        duration: inputs.duration,
+        paymentToken: inputs.paymentToken,
+        resources: inputs.resources,
+        userData: inputs.userData,
+        ports: file?.ports,
+        cmd: file?.cmd,
+        entrypoint: file?.entrypoint,
+        outputBucketId: inputs.outputBucketId,
+        dryRun: options.dryRun === true,
+        accept: options.accept ?? file?.accept,
+        wait: waitFromCli ? options.wait : (file?.wait ?? options.wait),
+        timeout: cliTimeout ?? file?.timeout,
+        subsidyProviders,
+      });
+    });
+
+  // saveTemplate command: write a template as a `startService --from-json` file
+  program
+    .command("saveTemplate")
+    .alias("exportTemplate")
+    .description(
+      "Saves a node template as a JSON file that 'startService --from-json' can start later",
+    )
+    .argument("<templateId>", "Template id (see getServiceTemplates)")
+    .argument("[file]", "Output file (default ./<templateId>.service.json)")
+    .option("-o, --output <file>", "Output file")
+    .option("-e, --env <computeEnvId>", "Compute environment ID to write")
+    .option(
+      "-d, --duration <seconds>",
+      "Duration in seconds to write",
+      parseInt,
+    )
+    .option("-t, --token <paymentToken>", "Payment token address to write")
+    .option(
+      "-r, --resources <resources>",
+      'Stringified JSON [{"id":"cpu","amount":1},...]; default: planned from the template',
+    )
+    .option(
+      "-s, --set <KEY=VALUE>",
+      "Set a template variable in the file (repeatable)",
+      collectResource,
+      [],
+    )
+    .option("-u, --user-data <json>", "JSON object of template variables")
+    .option(
+      "--user-data-file <path>",
+      "Path to JSON file with template variables",
+    )
+    .option("--output-bucket <bucketId>", "Persistent-storage bucket to write")
+    .option(
+      "--chainId <chainId>",
+      "Payment/escrow chain (default: active chain)",
+    )
+    .option(
+      "--reference",
+      'Write "template": "<id>" instead of copying image, ports and command',
+    )
+    .option("--force", "Overwrite an existing file")
+    .action(async (templateId, file, options) => {
+      // Offline checks first.
+      if (!TEMPLATE_ID_PATTERN.test(templateId)) {
+        throw new Error(
+          `Invalid template id "${templateId}" (expected lowercase letters, digits, "-" and "_").`,
+        );
+      }
+      const outPath = path.resolve(
+        expandHome(options.output || file || `${templateId}.service.json`),
+      );
+      if (fs.existsSync(outPath) && !options.force) {
+        throw new Error(
+          `File already exists: ${outPath}. Pass --force to overwrite it.`,
+        );
+      }
+      const inputs = collectTemplateInputs(options);
+
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      const paymentChainId = await routeExplicit(commands, inputs.chainFlag);
+      if (paymentChainId === null) return;
+
+      await commands.saveTemplate({
+        templateId,
+        outPath,
+        chainId: paymentChainId,
+        envId: inputs.envId,
+        envIsDefault: inputs.envIsDefault,
+        duration: inputs.duration,
+        paymentToken: inputs.paymentToken,
+        resources: inputs.resources,
+        userData: inputs.userData,
+        outputBucketId: inputs.outputBucketId,
+        reference: options.reference === true,
+        force: options.force === true,
+      });
     });
 
   // startService command
@@ -1710,6 +2057,10 @@ export async function createCLI() {
     .option(
       "--subsidyProviders <list>",
       "Subsidy provider contract addresses (comma-separated) to claim against. Omit for node defaults; 'none' (or empty) for no subsidy.",
+    )
+    .option(
+      "--output-bucket <bucketId>",
+      "Persistent-storage bucket mounted at /data/outputs",
     )
     .option("--from-json <path>", FROM_JSON_DESCRIPTION)
     .action(async (computeEnvId, duration, paymentToken, options, command) => {
@@ -1842,6 +2193,7 @@ export async function createCLI() {
         wait: waitFromCli ? options.wait : (file?.wait ?? options.wait),
         timeout: options.timeout ?? file?.timeout,
         subsidyProviders,
+        outputBucketId: options.outputBucket ?? file?.outputBucketId,
       });
     });
 

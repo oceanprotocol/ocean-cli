@@ -11,6 +11,7 @@ import {
   readJsonSpecFile,
   loadComputeSpec,
   loadServiceSpec,
+  loadServiceOverrides,
   formatSpecErrors,
   expandHome,
   SpecError,
@@ -163,7 +164,9 @@ describe("jobSpec", function () {
     });
 
     it("15b serviceIds entry with a comma is rejected", () => {
-      const r = v(validPaid({ datasets: ["a", "b"], serviceIds: ["a,b", null] }));
+      const r = v(
+        validPaid({ datasets: ["a", "b"], serviceIds: ["a,b", null] }),
+      );
       expect(paths(r)).to.include("serviceIds[0]");
       expect(msgOf(r, "serviceIds[0]")).to.contain("comma");
     });
@@ -493,6 +496,77 @@ describe("jobSpec", function () {
       );
       const i = loadServiceSpec(p);
       expect(i.userDataFilePath).to.equal(path.join(sub, "env.json"));
+    });
+  });
+
+  describe("outputBucketId + partial mode + loadServiceOverrides", () => {
+    it("1 partial mode: an empty object is valid", () => {
+      const r = validateServiceSpec({}, { baseDir: tmpDir, partial: true });
+      expect(r.errors).to.be.empty;
+    });
+
+    it("2 partial mode still type-checks given fields", () => {
+      const r = validateServiceSpec(
+        { duration: "x" },
+        { baseDir: tmpDir, partial: true },
+      );
+      expect(r.errors.map((e) => e.path)).to.include("duration");
+    });
+
+    it("3 outputBucketId round-trips through serviceSpecToInputs", () => {
+      const r = validateServiceSpec(
+        {
+          env: "e",
+          duration: 600,
+          paymentToken: ADDR,
+          image: "nginx",
+          outputBucketId: "b1",
+        },
+        { baseDir: tmpDir },
+      );
+      expect(r.errors).to.be.empty;
+      expect(serviceSpecToInputs(r.value!).outputBucketId).to.equal("b1");
+    });
+
+    it("4 loadServiceOverrides parses an inline object", () => {
+      const i = loadServiceOverrides('{"duration":7200,"userData":{"A":"b"}}');
+      expect(i.duration).to.equal(7200);
+      expect(JSON.parse(i.userDataInline!)).to.deep.equal({ A: "b" });
+      expect(i.envId).to.not.be.ok;
+    });
+
+    it("5 loadServiceOverrides hides the text on invalid JSON", () => {
+      let message = "";
+      try {
+        loadServiceOverrides('{"duration": TOPSECRET}');
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message).to.contain("not valid JSON");
+      expect(message).to.not.contain("TOPSECRET");
+    });
+
+    it("6 loadServiceOverrides suggests the nearest key", () => {
+      let message = "";
+      try {
+        loadServiceOverrides('{"durration":5}');
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message).to.contain("(inline parameters)");
+      expect(message).to.contain('did you mean "duration"');
+    });
+
+    it("7 loadServiceOverrides reads a file path", () => {
+      const p = path.join(tmpDir, "ov.json");
+      fs.writeFileSync(p, JSON.stringify({ env: "e1" }));
+      expect(loadServiceOverrides(p).envId).to.equal("e1");
+    });
+
+    it("8 loadServiceOverrides reports a missing file", () => {
+      expect(() => loadServiceOverrides("/nonexistent/p.json")).to.throw(
+        /Job file not found/,
+      );
     });
   });
 });

@@ -48,6 +48,7 @@ import {
   SubsidyPeriod,
   OPFSubsidyProvider,
   OneTimeSubsidyProvider,
+  ComputeEnvironment,
   ComputeResourceRequest,
   ComputeSearchDimensionResult,
   ServiceJob,
@@ -100,6 +101,21 @@ import {
   validateNode,
   nodeSubsidyInfo,
 } from "./nodeConnection.js";
+import {
+  EnvAccess,
+  TemplateInfo,
+  TemplateFilter,
+  USER_DATA_PLACEHOLDER,
+  buildServiceSpec,
+  envAccessNeeds,
+  findUnfilledPlaceholders,
+  resolveTemplateStart,
+  selectTemplates,
+  templateDetailLines,
+  templatePlanLines,
+  templateSummaryLines,
+} from "./templateHelpers.js";
+import { formatSpecErrors, validateServiceSpec } from "./jobSpec.js";
 import { escrowContractFor } from "./escrowHelpers.js";
 import {
   ResourceSearchParams,
@@ -2138,68 +2154,161 @@ export class Commands {
     return true;
   }
 
-  public async getServiceTemplates(nodeUrlOverride?: string): Promise<void> {
+  // Templates + environments of a node. Listing commands tolerate an environments failure
+  // (they then show "none"); start/save must not, so they pass tolerateEnvFailure = false.
+  private async fetchTemplateContext(
+    nodeUrl: string,
+    tolerateEnvFailure: boolean,
+  ): Promise<{ templates: TemplateInfo[]; envs: ComputeEnvironment[] }> {
+    const templates = ((await ProviderInstance.getServiceTemplates(nodeUrl)) ??
+      []) as TemplateInfo[];
+    let envs: ComputeEnvironment[] = [];
+    try {
+      envs = (await ProviderInstance.getComputeEnvironments(nodeUrl)) ?? [];
+    } catch (e) {
+      if (!tolerateEnvFailure) throw e;
+    }
+    return { templates, envs };
+  }
+
+  // Which environments this wallet may use. "unknown" = an access-list contract could not
+  // be read (its chain has no configured RPC, or the call failed); the node decides then.
+  private async resolveEnvAccess(
+    envs: ComputeEnvironment[],
+  ): Promise<Record<string, EnvAccess>> {
+    const consumer = await this.signer.getAddress();
+    // One on-chain read per distinct contract, shared by all environments.
+    const cache = new Map<string, Promise<boolean | null>>();
+    const onList = (chainId: number, address: string) => {
+      const key = `${chainId}:${address.toLowerCase()}`;
+      let pending = cache.get(key);
+      if (!pending) {
+        pending = (async () => {
+          if (!hasChain(chainId)) return null;
+          try {
+            const list = new AccessListContract(
+              address,
+              await this.signerFor(chainId),
+              chainId,
+            );
+            return Number(await list.balance(consumer)) > 0;
+          } catch {
+            return null;
+          }
+        })();
+        cache.set(key, pending);
+      }
+      return pending;
+    };
+
+    const out: Record<string, EnvAccess> = {};
+    for (const env of envs) {
+      const needs = envAccessNeeds(env, consumer);
+      if (needs.open || needs.addressListed) {
+        out[env.id] = "allowed";
+        continue;
+      }
+      const results = await Promise.all(
+        needs.lists.map((l) => onList(l.chainId, l.address)),
+      );
+      // No contracts at all means an address allow-list we are not on: denied.
+      out[env.id] = results.includes(true)
+        ? "allowed"
+        : results.includes(null)
+          ? "unknown"
+          : "denied";
+    }
+    return out;
+  }
+
+  public async getServiceTemplates(
+    nodeUrlOverride?: string,
+    opts: TemplateFilter & { raw?: boolean } = {},
+  ): Promise<void> {
     const nodeUrl = nodeUrlOverride || this.oceanNodeUrl;
     try {
-      const templates = await ProviderInstance.getServiceTemplates(nodeUrl);
-      if (!templates || templates.length < 1) {
+      const { templates, envs } = await this.fetchTemplateContext(
+        nodeUrl,
+        true,
+      );
+      if (templates.length < 1) {
         console.log(
           chalk.yellow("Node has no Service-on-Demand templates configured."),
         );
         return;
       }
 
-      let envs = [];
-      try {
-        envs = await ProviderInstance.getComputeEnvironments(nodeUrl);
-      } catch {
-        envs = [];
-      }
-
-      for (const t of templates) {
-        const imageSpec = t.tag
-          ? `${t.image}:${t.tag}`
-          : t.checksum
-            ? `${t.image}@${t.checksum}`
-            : t.dockerfile
-              ? `${t.image} (dockerfile)`
-              : t.image;
-        console.log(`\n${chalk.bold(t.id)}${t.name ? ` — ${t.name}` : ""}`);
-        if (t.description) console.log(`  ${t.description}`);
-        console.log(`  image: ${imageSpec}`);
-        console.log(`  exposedPorts: ${JSON.stringify(t.exposedPorts ?? [])}`);
-        if (t.userConfigurableEnvVars?.length) {
-          console.log("  userConfigurableEnvVars:");
-          for (const v of t.userConfigurableEnvVars) {
-            console.log(
-              `    - ${v.key}${v.sensitive ? " (sensitive)" : ""}${
-                v.validation ? ` [validation: ${v.validation}]` : ""
-              }`,
-            );
-          }
-        }
-        if (t.recommendedResources?.length) {
+      const access = await this.resolveEnvAccess(envs);
+      const { shown, hiddenUnlisted } = selectTemplates(templates, opts);
+      for (const t of shown) {
+        // Environments this wallet is not allowed to use are not "compatible".
+        const compatible = findServiceEnvironments(envs, t)
+          .filter((e) => access[e.id] !== "denied")
+          .map((e) => e.id);
+        const [title, ...rest] = templateSummaryLines(t, compatible);
+        console.log(`\n${chalk.bold(title)}`);
+        rest.forEach((line, i) => {
+          // The compatible-environments line is always last; colour it red when none, by
+          // position (not by matching display text, which a template's name could contain).
+          const isLast = i === rest.length - 1;
           console.log(
-            `  recommendedResources: ${JSON.stringify(t.recommendedResources)}`,
+            isLast && compatible.length === 0 ? chalk.red(line) : line,
           );
-        }
-        const compatible = findServiceEnvironments(envs, t).map((e) => e.id);
-        if (compatible.length) {
-          console.log(`  compatible environments: ${compatible.join(", ")}`);
-        } else {
-          console.log(
-            chalk.red(
-              "  compatible environments: none — insufficient free resources or services disabled",
-            ),
-          );
-        }
+        });
       }
+      console.log(
+        `\n${shown.length} template(s) shown` +
+          (hiddenUnlisted
+            ? `, ${hiddenUnlisted} unlisted hidden (--all shows them)`
+            : "") +
+          ".",
+      );
+      console.log(
+        "Details: getServiceTemplate <id>   Start: startTemplate <id>   Save: saveTemplate <id>",
+      );
 
-      // Stable, machine-parseable line (mirrors getComputeEnvironments).
-      console.log("Service templates: " + JSON.stringify(templates));
+      // Legacy machine-parseable line, opt-in because real catalogues are very large.
+      if (opts.raw) {
+        console.log("Service templates: " + JSON.stringify(templates));
+      }
     } catch (error) {
       console.error(chalk.red("Error fetching service templates:"), error);
     }
+  }
+
+  public async getServiceTemplate(
+    templateId: string,
+    nodeUrlOverride?: string,
+    full = false,
+  ): Promise<void> {
+    const nodeUrl = nodeUrlOverride || this.oceanNodeUrl;
+    const { templates, envs } = await this.fetchTemplateContext(nodeUrl, true);
+    const t = templates.find((x) => x.id === templateId);
+    if (!t) {
+      throw new Error(
+        `Template "${templateId}" not found on the node. Available templates: ${
+          templates.map((x) => x.id).join(", ") || "none"
+        }.`,
+      );
+    }
+    const access = await this.resolveEnvAccess(envs);
+    const envReasons = envs.map((e) => ({
+      envId: e.id,
+      reason:
+        e.features?.services === false
+          ? "services are disabled"
+          : access[e.id] === "denied"
+            ? "your address is not on this environment's access list"
+            : templateMismatchReason(e, t),
+    }));
+    const [title, ...rest] = templateDetailLines(t, envReasons, full);
+    console.log(`\n${chalk.bold(title)}`);
+    for (const line of rest) console.log(line);
+    const required = (t.userConfigurableEnvVars ?? [])
+      .filter((v) => v.required)
+      .map((v) => ` --set ${v.key}=<value>`)
+      .join("");
+    console.log(`\nStart it: startTemplate ${t.id}${required}`);
   }
 
   public async startService(opts: {
@@ -2223,6 +2332,7 @@ export class Commands {
     wait?: boolean;
     timeout?: number;
     subsidyProviders?: string[];
+    outputBucketId?: string;
   }): Promise<ServiceJob | undefined> {
     try {
       const { chainId } = await this.signer.provider.getNetwork();
@@ -2373,6 +2483,9 @@ export class Commands {
         resources = resolveServiceResources(template, env);
       }
       console.log(`Requested resources: ${JSON.stringify(resources)}`);
+      if (opts.outputBucketId) {
+        console.log(`Output bucket: ${opts.outputBucketId}`);
+      }
 
       // 4. Duration
       if (!Number.isInteger(opts.duration) || opts.duration <= 0) {
@@ -2396,10 +2509,13 @@ export class Commands {
           userDataFromFile = JSON.parse(
             fs.readFileSync(opts.userDataFilePath, "utf8"),
           );
-        } catch (e) {
+        } catch {
+          // Do NOT log the caught error: a JSON parse error quotes the surrounding file
+          // content, which may be a secret (same reason readJsonSpecFile sanitizes it).
           console.error(
-            chalk.red(`Cannot read user-data file at ${opts.userDataFilePath}`),
-            e,
+            chalk.red(
+              `Cannot read user-data file at ${opts.userDataFilePath} (not found or not valid JSON).`,
+            ),
           );
           return;
         }
@@ -2417,6 +2533,18 @@ export class Commands {
       }
       const userDataKeys = describeUserDataKeys(userData);
       if (userDataKeys) console.log(`userData keys: ${userDataKeys}`);
+
+      // saveTemplate writes REPLACE_ME for required variables the user still has to fill in.
+      const unfilled = findUnfilledPlaceholders(userData);
+      if (unfilled.length) {
+        console.error(
+          chalk.red(
+            `Replace the ${USER_DATA_PLACEHOLDER} placeholder for: ${unfilled.join(", ")} ` +
+              "(edit the JSON file, or pass --user-data).",
+          ),
+        );
+        return;
+      }
 
       // 6. Cost + the payer's share of it (read-only; funding happens after the prompt)
       const cost = estimateServiceCost(
@@ -2497,6 +2625,7 @@ export class Commands {
         payment: { chainId: chainIdNum, token: opts.paymentToken },
         // Tri-state consumer-selected subsidy providers (ocean.js #2160 / #2163).
         subsidyProviders: opts.subsidyProviders,
+        outputBucketId: opts.outputBucketId,
       };
 
       const jobs = await ProviderInstance.serviceStart(
@@ -2545,6 +2674,190 @@ export class Commands {
     } catch (error) {
       console.error(chalk.red("Error starting service:"), error);
     }
+  }
+
+  public async startTemplate(opts: {
+    templateId: string;
+    chainId: number; // payment/escrow chain, already routed with useChain
+    envId?: string;
+    envIsDefault?: boolean;
+    duration?: number;
+    paymentToken?: string;
+    resources?: ComputeResourceRequest[];
+    userData?: Record<string, unknown>;
+    ports?: number[];
+    cmd?: string[];
+    entrypoint?: string[];
+    outputBucketId?: string;
+    dryRun?: boolean;
+    accept?: boolean;
+    wait?: boolean;
+    timeout?: number;
+    subsidyProviders?: string[];
+  }): Promise<ServiceJob | undefined> {
+    const { templates, envs } = await this.fetchTemplateContext(
+      this.oceanNodeUrl,
+      false,
+    );
+    // Throws a plain Error naming what could not be resolved (index.ts prints it, exit 1).
+    const resolved = resolveTemplateStart({
+      templateId: opts.templateId,
+      templates,
+      envs,
+      chainId: opts.chainId,
+      envId: opts.envId,
+      envIsDefault: opts.envIsDefault,
+      paymentToken: opts.paymentToken,
+      duration: opts.duration,
+      resources: opts.resources,
+      userData: opts.userData,
+      envAccess: await this.resolveEnvAccess(envs),
+    });
+    for (const line of templatePlanLines(resolved)) console.log(line);
+
+    if (opts.dryRun) {
+      console.log(
+        chalk.yellow("Dry run: nothing was started and nothing was paid."),
+      );
+      return;
+    }
+
+    return this.startService({
+      envId: resolved.env.id,
+      duration: resolved.duration,
+      paymentToken: resolved.paymentToken,
+      templateId: resolved.template.id,
+      cmd: opts.cmd,
+      entrypoint: opts.entrypoint,
+      ports: opts.ports,
+      resources: JSON.stringify(resolved.resources),
+      userDataInline: Object.keys(resolved.userData).length
+        ? JSON.stringify(resolved.userData)
+        : undefined,
+      outputBucketId: opts.outputBucketId,
+      accept: opts.accept,
+      wait: opts.wait,
+      timeout: opts.timeout,
+      subsidyProviders: opts.subsidyProviders,
+    });
+  }
+
+  public async saveTemplate(opts: {
+    templateId: string;
+    outPath: string; // absolute
+    chainId: number;
+    envId?: string;
+    envIsDefault?: boolean;
+    duration?: number;
+    paymentToken?: string;
+    resources?: ComputeResourceRequest[];
+    userData?: Record<string, unknown>;
+    outputBucketId?: string;
+    reference?: boolean;
+    force?: boolean;
+  }): Promise<string> {
+    const { templates, envs } = await this.fetchTemplateContext(
+      this.oceanNodeUrl,
+      false,
+    );
+    const resolved = resolveTemplateStart({
+      templateId: opts.templateId,
+      templates,
+      envs,
+      chainId: opts.chainId,
+      envId: opts.envId,
+      envIsDefault: opts.envIsDefault,
+      paymentToken: opts.paymentToken,
+      duration: opts.duration,
+      resources: opts.resources,
+      userData: opts.userData,
+      envAccess: await this.resolveEnvAccess(envs),
+      allowMissingRequired: true,
+    });
+
+    const dir = path.dirname(opts.outPath);
+    const dockerfileName = `${path
+      .basename(opts.outPath)
+      .replace(/\.json$/i, "")}.Dockerfile`;
+    const dockerfilePath = path.join(dir, dockerfileName);
+    const { spec, dockerfileContent } = buildServiceSpec(resolved, {
+      reference: opts.reference,
+      outputBucketId: opts.outputBucketId,
+      dockerfileRelPath: `./${dockerfileName}`,
+    });
+
+    fs.mkdirSync(dir, { recursive: true });
+    if (dockerfileContent !== undefined) {
+      if (fs.existsSync(dockerfilePath) && !opts.force) {
+        throw new Error(
+          `File already exists: ${dockerfilePath}. Pass --force to overwrite it.`,
+        );
+      }
+      fs.writeFileSync(dockerfilePath, dockerfileContent, { mode: 0o600 });
+      try {
+        // `mode` only applies to a newly created file; enforce 0600 on a --force overwrite too.
+        fs.chmodSync(dockerfilePath, 0o600);
+      } catch {
+        // best effort (e.g. filesystems without POSIX modes)
+      }
+    }
+
+    // Guarantee the file loads with `startService --from-json`.
+    const check = validateServiceSpec(spec, { baseDir: dir });
+    if (!check.value) {
+      if (dockerfileContent !== undefined) {
+        fs.rmSync(dockerfilePath, { force: true });
+      }
+      throw new Error(
+        "Internal error: the generated file would not pass startService --from-json validation.\n" +
+          formatSpecErrors(opts.outPath, check.errors),
+      );
+    }
+
+    fs.writeFileSync(opts.outPath, JSON.stringify(spec, null, 2) + "\n", {
+      mode: 0o600,
+    });
+    try {
+      // `mode` above only applies to a newly created file; enforce it on --force too.
+      fs.chmodSync(opts.outPath, 0o600);
+    } catch {
+      // best effort (e.g. filesystems without POSIX modes)
+    }
+
+    console.log(
+      chalk.green(
+        `Saved template "${resolved.template.id}" to ${opts.outPath}`,
+      ),
+    );
+    if (dockerfileContent !== undefined) {
+      console.log(`Dockerfile written to ${dockerfilePath}`);
+    }
+    for (const note of resolved.notes) console.log(`Note: ${note}`);
+    if (resolved.missingRequired.length) {
+      console.log(
+        chalk.yellow(
+          `Edit before starting: replace ${USER_DATA_PLACEHOLDER} for ${resolved.missingRequired.join(", ")}`,
+        ),
+      );
+    }
+    const optional = (resolved.template.userConfigurableEnvVars ?? [])
+      .map((v) => v.key)
+      .filter(
+        (k) =>
+          !(k in resolved.userData) && !resolved.missingRequired.includes(k),
+      );
+    if (optional.length) {
+      console.log(
+        `Optional variables you can add under "userData": ${optional.join(", ")}`,
+      );
+    }
+    console.log(
+      chalk.yellow(
+        "The file may contain secrets (userData). Keep it out of version control.",
+      ),
+    );
+    console.log(`Start it with: startService --from-json ${opts.outPath}`);
+    return opts.outPath;
   }
 
   public async getServiceStatus(

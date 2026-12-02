@@ -80,6 +80,7 @@ All registered in `src/cli.ts` via Commander (`commander` v13). Every command su
 - Tokens/auth: `mintOcean`, `generateAuthToken`, `invalidateAuthToken`.
 - Escrow: `depositEscrow`, `getUserFundsEscrow`, `withdrawFromEscrow`, `authorizeEscrow`, `getAuthorizationsEscrow`, `getEscrowInfo` (alias `escrowInfo`).
 - Access lists: `createAccessList`, `addToAccessList`, `checkAccessList`, `removeFromAccessList`.
+- Service templates: `getServiceTemplates` (alias `serviceTemplates`; `--category`/`--kind`/`--all`/`--raw`), `getServiceTemplate` (aliases `serviceTemplate`/`showTemplate`), `startTemplate` (alias `runTemplate`), `saveTemplate` (alias `exportTemplate`).
 - Subsidy providers: `getSubsidyProviders` (alias `subsidyProviders`), `getSubsidyStatus` (alias `subsidyStatus`). Provider addresses come **only** from the node's status (`nodeSubsidyInfo` in `nodeConnection.ts`), never from bundled config — a node may not support subsidies. `getSubsidyStatus` uses the ocean.js `SubsidyView`/`OPFSubsidyProvider`/`OneTimeSubsidyProvider` wrappers. Compute/service commands (`startCompute`, `startService`, `extendService`) also take `--subsidyProviders <list>` (tri-state: omit → node default, `none`/empty → `[]`, CSV → those; parsed by `parseSubsidyProviders` in `helpers.ts`). `startFreeCompute` ignores it.
 - Persistent storage buckets: `createBucket`, `addFileToBucket`, `listBuckets`, `listFilesInBucket`, `getFileObject`, `deleteFile`.
 - Admin: `downloadNodeLogs`.
@@ -198,7 +199,26 @@ Pure module (no network, no `Commands`) behind `--from-json`. `loadComputeSpec(p
 rejected, values never echoed because the file may hold secrets) and return the same string /
 opts values the actions already build from flags, so `Commands` is unchanged. They throw a plain
 `Error`, which `index.ts` turns into a red message (REPL) or exit 1 (one-shot). Paths in a
-service file resolve against the file's directory.
+service file resolve against the file's directory. `jobSpec.ts` also exposes
+`validateServiceSpec(raw, {baseDir, partial})` (partial mode drops the env/duration/paymentToken
+and template-or-image requirements, for `startTemplate`'s `[params]`), `loadServiceOverrides`
+(an inline JSON object or a path, same keys as a service file, none required) and the
+`outputBucketId` key.
+
+### Service templates (`src/templateHelpers.ts`)
+
+Pure module (no network). `resolveTemplateStart` turns "template id + whatever the user gave"
+into a full start request: environment (explicit, else `setNodeEnv`, else the cheapest that
+fits), token (the env's only one on the payment chain), duration (3600 s clamped to the env's
+service bounds), resources (`sizeSharedResources` + cheapest `planGpuLayouts` candidate), and
+the template's `gpuCountEnv` variable. `Commands.startTemplate` prints that plan and delegates
+to `Commands.startService`; `Commands.saveTemplate` writes it through `buildServiceSpec` as a
+`startService --from-json` file (validated with `validateServiceSpec` before writing).
+`TemplateInfo` widens ocean.js's `ServiceTemplatePublic` with the node's catalogue fields.
+The node's `SERVICE_START` takes no template id, so the client always copies image/ports/command.
+Environment access lists (`env.access`) are checked client-side in `Commands.resolveEnvAccess`
+(one `balanceOf` read per distinct access-list contract; a chain with no RPC → "unknown"), but
+the node remains the authority and rejects an unauthorized start before any payment.
 
 ### Transport: HTTP vs P2P, and node selection (`src/nodeConnection.ts`)
 
@@ -251,3 +271,5 @@ CI (`.github/workflows/ci.yml`) has three jobs: `build`, `lint`, and `test_syste
 - `fixAndParseProviderFees` is a regex JSON patcher for the initialize→start round trip; prefer fixing the data shape over extending the regex.
 - A new command is refused when no node is set unless its canonical name is added to `NODE_FREE_COMMANDS` in `cli.ts`. The gate is a single root-level `preAction` hook keyed on `actionCommand.name()` (canonical, so aliases resolve for free) and throws a **plain `Error`, not a `CommanderError`** — that is what makes `index.ts` report it in red and keep the REPL alive, while one-shot mode exits 1.
 - `supportedCommands` in `index.ts` uses `command.aliases()` (plural). The old `alias()` returned only the first alias, silently making extra aliases unreachable in the REPL.
+- `getServiceTemplates` prints the full JSON only with `--raw` (`test/serviceFlow.test.ts` relies on that flag). The default output is the compact catalogue.
+- `saveTemplate` writes `REPLACE_ME` for missing required variables; `startService` refuses to start while a value still equals it.

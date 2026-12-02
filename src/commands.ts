@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import util from "util";
+import { pipeline } from "stream/promises";
 import {
   createAssetUtil,
   handleComputeOrder,
@@ -105,6 +106,11 @@ import {
 } from "./nodeConnection.js";
 import { escrowContractFor } from "./escrowHelpers.js";
 import {
+  serviceMetadataError,
+  serviceStartMetadata,
+  ServiceMetadata,
+} from "./jobSpec.js";
+import {
   ResourceSearchParams,
   ProviderEnvRow,
   buildRows,
@@ -116,6 +122,7 @@ import {
 } from "./searchResourcesHelpers.js";
 
 const UPLOAD_TIMEOUT_MS = 30 * 60_000;
+const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 
 // Upper bound for a single compute-provider DHT search (per tier). A DHT lookup keeps querying
 // the network for the full window rather than returning early, so in practice this is also how
@@ -2226,6 +2233,7 @@ export class Commands {
     resources?: string;
     userDataInline?: string;
     userDataFilePath?: string;
+    metadata?: ServiceMetadata;
     accept?: boolean;
     wait?: boolean;
     timeout?: number;
@@ -2299,6 +2307,16 @@ export class Commands {
           );
           return;
         }
+      }
+
+      // A template start labels itself for the dashboard; --metadata adds keys or overrides them.
+      // ocean.js types the public template without kind/service, but the node sends both.
+      const metadata = serviceStartMetadata(template, opts.metadata);
+      const metadataProblem =
+        metadata !== undefined ? serviceMetadataError(metadata) : undefined;
+      if (metadataProblem) {
+        console.error(chalk.red(`Service metadata ${metadataProblem}`));
+        return;
       }
 
       // Explicit flags override template values.
@@ -2529,6 +2547,8 @@ export class Commands {
         payment: { chainId: chainIdNum, token: opts.paymentToken },
         // Tri-state consumer-selected subsidy providers (ocean.js #2160 / #2163).
         subsidyProviders: opts.subsidyProviders,
+        // Owner labels (e.g. the dashboard's appType/appId), stored as-is by the node.
+        ...(metadata !== undefined ? { metadata } : {}),
       };
 
       const jobs = await ProviderInstance.serviceStart(
@@ -4350,6 +4370,155 @@ export class Commands {
       console.log(util.inspect(result, false, null, true));
     } catch (error) {
       console.error(chalk.red("Error deleting file: "), error);
+    }
+  }
+
+  public async downloadBucketFile(args: string[]): Promise<void> {
+    // Tracks whether THIS run opened the output file. A failure before this is
+    // set (e.g. the provider rejects a missing file) leaves any pre-existing
+    // file on disk untouched and unrelated, so it must not be advertised as a
+    // resumable partial. Only a resume hint for a file this run wrote is valid.
+    let outputInitialized = false;
+    try {
+      const bucketId = args[1];
+      const fileName = args[2];
+      const destPath = args[3] || ".";
+      if (!bucketId || !fileName) {
+        console.error(chalk.red("bucketId and fileName are required"));
+        return;
+      }
+      // Strict offset parse: parseInt would accept junk suffixes ("6abc" -> 6),
+      // so validate the raw token first. Empty/omitted -> 0.
+      const rawOffset = args[4];
+      if (
+        rawOffset !== undefined &&
+        rawOffset !== null &&
+        rawOffset !== "" &&
+        !/^\d+$/.test(String(rawOffset))
+      ) {
+        console.error(chalk.red("offset must be a non-negative integer"));
+        return;
+      }
+      const offset = rawOffset ? parseInt(String(rawOffset), 10) : 0;
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        console.error(chalk.red("offset must be a non-negative integer"));
+        return;
+      }
+
+      // Write into destPath under the file's basename. Bucket file names may
+      // contain "/"; basename strips directory components, preventing a
+      // node-/bucket-supplied name from escaping destPath. Reject the residual
+      // "."/".." cases, which would resolve to a directory (EISDIR on write).
+      const base = path.basename(fileName);
+      if (!base || base === "." || base === "..") {
+        console.error(chalk.red(`Invalid file name: ${fileName}`));
+        return;
+      }
+      const outPath = path.join(destPath, base);
+
+      // Create the destination dir up front so createWriteStream does not fail
+      // asynchronously with an unhandled 'error' event.
+      fs.mkdirSync(destPath, { recursive: true });
+
+      // Resume safety: appending only makes sense when the existing file is
+      // exactly `offset` bytes; otherwise we'd duplicate or gap the data.
+      if (offset > 0) {
+        let existingSize = 0;
+        try {
+          existingSize = fs.statSync(outPath).size;
+        } catch {
+          existingSize = 0;
+        }
+        if (existingSize !== offset) {
+          console.error(
+            chalk.red(
+              `Cannot resume: '${outPath}' is ${existingSize} bytes but offset is ${offset}. ` +
+                `Re-run with offset ${existingSize}, or remove the file to start fresh.`,
+            ),
+          );
+          return;
+        }
+      }
+
+      // Bound the transfer so a stalled/hostile node cannot hang the command
+      // indefinitely (mirrors addFileToBucket's upload timeout). The controller
+      // lets an output-side failure abort the provider read immediately, instead
+      // of leaving the node connection open until the timeout fires.
+      const abortController = new AbortController();
+      const signal = AbortSignal.any([
+        AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+        abortController.signal,
+      ]);
+      const stream = await ProviderInstance.downloadPersistentStorageFile(
+        this.oceanNodeUrl,
+        this.signer,
+        bucketId,
+        fileName,
+        offset,
+        signal,
+      );
+
+      // Stream to disk (persistent-storage files may be large). pipeline handles
+      // backpressure, propagates stream errors into this try/catch, and destroys
+      // both ends on failure. Append rather than truncate when resuming.
+      let received = 0;
+      const counted = (async function* () {
+        for await (const chunk of stream) {
+          received += chunk.length;
+          yield chunk;
+        }
+      })();
+      const out = fs.createWriteStream(
+        outPath,
+        offset > 0 ? { flags: "a" } : {},
+      );
+      // Mark the output as ours only once it is actually opened. createWriteStream
+      // opens the file asynchronously, so 'open' fires only after a successful
+      // fs.open — by then, for offset 0, the "w" flag has truncated any
+      // pre-existing file, so a later partial is genuinely ours. If the open
+      // fails (EACCES/EISDIR on an existing entry), 'open' never fires and the
+      // untouched entry is left alone and never advertised as resumable.
+      out.once("open", () => {
+        outputInitialized = true;
+      });
+      // If the write side fails (open error, ENOSPC, etc.), abort the provider
+      // read at once rather than letting it run on until the timeout.
+      out.once("error", () => abortController.abort());
+      await pipeline(counted, out, { signal });
+
+      console.log(
+        chalk.green(
+          `File '${fileName}' downloaded from bucket ${bucketId} (${received} bytes${
+            offset > 0 ? `, resumed from ${offset}` : ""
+          }): ${outPath}`,
+        ),
+      );
+    } catch (error) {
+      console.error(chalk.red("Error downloading file: "), error);
+      // Only hint resume when this run actually opened the output and wrote a
+      // genuine partial. If the download failed before the output was opened,
+      // any file on disk is a pre-existing, unrelated one — suggesting resume
+      // against it would corrupt it on the next append.
+      if (outputInitialized) {
+        try {
+          const base = path.basename(args[2] || "");
+          if (base && base !== "." && base !== "..") {
+            const outPath = path.join(args[3] || ".", base);
+            if (fs.existsSync(outPath)) {
+              const size = fs.statSync(outPath).size;
+              if (size > 0) {
+                console.error(
+                  chalk.yellow(
+                    `Partial file kept (${size} bytes): ${outPath}. Resume with offset ${size}.`,
+                  ),
+                );
+              }
+            }
+          }
+        } catch {
+          // best-effort hint only
+        }
+      }
     }
   }
 }

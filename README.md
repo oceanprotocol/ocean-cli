@@ -236,6 +236,8 @@ ocean-cli stopService <serviceId>
 - Image spec: at most one of `--tag`, `--checksum`, `--dockerfile`. Keep the tag out of `--image`, otherwise the node builds an invalid `image:tag:latest`.
 - Containers run with `CapDrop ALL` and cannot bind ports below 1024; listen on a high port such as 8080.
 - `--user-data` is a JSON object of container env vars, encrypted to the node's key. Values are never logged.
+- A `--template <id>` start labels the service for the dashboard automatically (`metadata` `{"appType":"template"|"service","appId":"<id>"}`, the same labels the dashboard stamps on its own launches: `template` for a bundle or curated model, `service` for a bare one), so it shows that exact template instead of a generic "vLLM"/"ComfyUI" row and can be edited/extended there. An `--image` start carries no labels.
+- `--metadata` adds owner labels or overrides the automatic ones (your keys win). They are stored as-is and in clear, so never put secrets in them: a flat JSON object of string/number/boolean values, at most 1024 characters as JSON. On `restartService`, `--metadata` replaces the stored labels; omit it to keep them.
 - `getServiceStatus` shows your services in full; `getServices` lists all owners' services with the image spec stripped and supports `--status`, `--include-all`, `--from`.
 - `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping ports, expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears).
 
@@ -335,6 +337,7 @@ and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subs
 | `resources` | array | no | Same entry rules as `startCompute` |
 | `userData` | object | no | Not together with `userDataFile` |
 | `userDataFile` | string (path) | no | File must exist |
+| `metadata` | object | no | Flat object of string/number/boolean values, at most 1024 characters as JSON |
 | `chainId` | number | no | Integer >= 1 |
 | `subsidyProviders` | array or `"none"` | no | As `startCompute` |
 | `outputBucketId` | string | no | Non-empty |
@@ -395,7 +398,22 @@ ocean-cli addFileToBucket <bucketId> ./file.csv [fileName] # name defaults to th
 ocean-cli listBuckets [--owner 0xOwner]                    # defaults to the signer
 ocean-cli listFilesInBucket <bucketId>
 ocean-cli getFileObject <bucketId> <fileName>              # file-object descriptor
+ocean-cli downloadBucketFile <bucketId> <fileName> [destPath] [offset]  # pull the file to disk; offset resumes/appends
 ocean-cli deleteFile <bucketId> <fileName>
+```
+
+`downloadBucketFile` (alias `downloadFromBucket`) streams the file to
+`destPath` (default: current dir) under the file's basename. With `offset` `0`
+(the default) it writes the whole file, **truncating** any existing file of the
+same name. A positive `offset` **resumes** a partial download: the bytes from
+that offset are **appended** to the existing file, which must already be exactly
+`offset` bytes (otherwise the command refuses, to avoid corrupting it). Resume
+requires the Ocean Node to honor HTTP `Range` requests (answer `206`); against a
+node that doesn't, the command reports the error and keeps the partial file.
+
+```bash
+# Resume: a 6-byte partial ("hello ") is already on disk; fetch the rest from byte 6
+ocean-cli downloadBucketFile <bucketId> alice-bob.txt ./out 6
 ```
 
 ### Auth tokens
@@ -421,7 +439,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 
 ## Command reference
 
-56 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
+57 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
 
 | Command | Aliases | Arguments | Options |
 | --- | --- | --- | --- |
@@ -452,12 +470,12 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `getServiceTemplate` | `serviceTemplate`, `showTemplate` | `<templateId>` | `-n, --node`, `--full` |
 | `startTemplate` | `runTemplate` | `<templateId> [params]` | `-e, --env`, `-d, --duration`, `-t, --token`, `-r, --resources`, `-s, --set`, `-u, --user-data`, `--user-data-file`, `--output-bucket`, `--dry-run`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders` |
 | `saveTemplate` | `exportTemplate` | `<templateId> [file]` | `-o, --output`, `-e, --env`, `-d, --duration`, `-t, --token`, `-r, --resources`, `-s, --set`, `-u, --user-data`, `--user-data-file`, `--output-bucket`, `--chainId`, `--reference`, `--force` |
-| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders`, `--output-bucket`, `-e, --env`, `--from-json` |
+| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--metadata`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders`, `--output-bucket`, `-e, --env`, `--from-json` |
 | `getServiceStatus` | `myServices` | `[serviceId]` | `-s, --service`, `-v, --verbose` |
 | `getServices` | `listServices` | `[node]` | `-n, --node`, `--status`, `--include-all`, `--from`, `-v, --verbose` |
 | `serviceLogs` | `computeServiceLogs` | `[serviceId]` | `-s, --service`, `--since` |
 | `extendService` | | `[serviceId] [additionalDuration] [paymentToken]` | `-s, --service`, `--duration`, `-t, --token`, `--accept`, `--chainId`, `--subsidyProviders` |
-| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--wait`, `--timeout` |
+| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--metadata`, `--wait`, `--timeout` |
 | `stopService` | | `[serviceId]` | `-s, --service` |
 | `mintOcean` | | | `-t, --token`, `--chainId` |
 | `generateAuthToken` | | | |
@@ -479,6 +497,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `listBuckets` | | | `-o, --owner` |
 | `listFilesInBucket` | | `<bucketId>` | |
 | `getFileObject` | | `<bucketId> <fileName>` | |
+| `downloadBucketFile` (alias `downloadFromBucket`) | | `<bucketId> <fileName> [destPath] [offset]` | |
 | `deleteFile` | | `<bucketId> <fileName>` | |
 | `downloadNodeLogs` | | `[output] [last] [from] [to]` | `-o, --output`, `-l, --last`, `-f, --from`, `-t, --to`, `-m, --maxLogs` |
 

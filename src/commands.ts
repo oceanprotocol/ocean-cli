@@ -2226,18 +2226,27 @@ export class Commands {
     opts: TemplateFilter & { raw?: boolean } = {},
   ): Promise<void> {
     const nodeUrl = nodeUrlOverride || this.oceanNodeUrl;
+    let templates: TemplateInfo[];
+    let envs: ComputeEnvironment[];
     try {
-      const { templates, envs } = await this.fetchTemplateContext(
-        nodeUrl,
-        true,
-      );
-      if (templates.length < 1) {
-        console.log(
-          chalk.yellow("Node has no Service-on-Demand templates configured."),
-        );
-        return;
-      }
+      ({ templates, envs } = await this.fetchTemplateContext(nodeUrl, true));
+    } catch (error) {
+      console.error(chalk.red("Error fetching service templates:"), error);
+      return;
+    }
 
+    if (templates.length < 1) {
+      console.log(
+        chalk.yellow("Node has no Service-on-Demand templates configured."),
+      );
+      // Keep the machine-parseable line well-formed for scripts even when empty.
+      if (opts.raw) console.log("Service templates: []");
+      return;
+    }
+
+    // Render the human catalogue. A failure here must not swallow the --raw line below, which
+    // scripts rely on, so the raw record is printed last and regardless.
+    try {
       const access = await this.resolveEnvAccess(envs);
       const { shown, hiddenUnlisted } = selectTemplates(templates, opts);
       for (const t of shown) {
@@ -2266,13 +2275,14 @@ export class Commands {
       console.log(
         "Details: getServiceTemplate <id>   Start: startTemplate <id>   Save: saveTemplate <id>",
       );
-
-      // Legacy machine-parseable line, opt-in because real catalogues are very large.
-      if (opts.raw) {
-        console.log("Service templates: " + JSON.stringify(templates));
-      }
     } catch (error) {
-      console.error(chalk.red("Error fetching service templates:"), error);
+      console.error(chalk.red("Error rendering service templates:"), error);
+    }
+
+    // Legacy machine-parseable line, opt-in because real catalogues are very large. Printed last
+    // and even when the rendering above failed.
+    if (opts.raw) {
+      console.log("Service templates: " + JSON.stringify(templates));
     }
   }
 
@@ -2742,6 +2752,23 @@ export class Commands {
     });
   }
 
+  // Writes a 0600 file atomically: content goes to a fresh temp file (created 0600, so it never
+  // inherits an existing file's looser permissions) which is then renamed over the destination.
+  // Secret content is never exposed through a world-readable file, and a failed write never
+  // half-replaces the target (the error propagates, so no "saved" message is printed).
+  private writePrivateFile(destPath: string, content: string): void {
+    const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.floor(
+      Math.random() * 1e9,
+    )}`;
+    fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
+    try {
+      fs.renameSync(tmpPath, destPath);
+    } catch (e) {
+      fs.rmSync(tmpPath, { force: true });
+      throw e;
+    }
+  }
+
   public async saveTemplate(opts: {
     templateId: string;
     outPath: string; // absolute
@@ -2787,19 +2814,24 @@ export class Commands {
     });
 
     fs.mkdirSync(dir, { recursive: true });
+    // No-replace guard for BOTH output files, enforced in the method itself (not only in the CLI
+    // action) so a direct caller cannot silently overwrite either file.
+    if (!opts.force) {
+      for (const p of [
+        opts.outPath,
+        dockerfileContent !== undefined ? dockerfilePath : undefined,
+      ]) {
+        if (p && fs.existsSync(p)) {
+          throw new Error(
+            `File already exists: ${p}. Pass --force to overwrite it.`,
+          );
+        }
+      }
+    }
+
     if (dockerfileContent !== undefined) {
-      if (fs.existsSync(dockerfilePath) && !opts.force) {
-        throw new Error(
-          `File already exists: ${dockerfilePath}. Pass --force to overwrite it.`,
-        );
-      }
-      fs.writeFileSync(dockerfilePath, dockerfileContent, { mode: 0o600 });
-      try {
-        // `mode` only applies to a newly created file; enforce 0600 on a --force overwrite too.
-        fs.chmodSync(dockerfilePath, 0o600);
-      } catch {
-        // best effort (e.g. filesystems without POSIX modes)
-      }
+      // The Dockerfile must be on disk for validateServiceSpec to accept the relative path below.
+      this.writePrivateFile(dockerfilePath, dockerfileContent);
     }
 
     // Guarantee the file loads with `startService --from-json`.
@@ -2814,15 +2846,7 @@ export class Commands {
       );
     }
 
-    fs.writeFileSync(opts.outPath, JSON.stringify(spec, null, 2) + "\n", {
-      mode: 0o600,
-    });
-    try {
-      // `mode` above only applies to a newly created file; enforce it on --force too.
-      fs.chmodSync(opts.outPath, 0o600);
-    } catch {
-      // best effort (e.g. filesystems without POSIX modes)
-    }
+    this.writePrivateFile(opts.outPath, JSON.stringify(spec, null, 2) + "\n");
 
     console.log(
       chalk.green(

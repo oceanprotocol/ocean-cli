@@ -243,7 +243,7 @@ ocean-cli stopService <serviceId>
 
 A node publishes *service templates*: predefined services (image, ports, command, recommended resources, and the variables you may set). `startTemplate` resolves everything `startService` needs from the template and the node, in this order:
 
-1. Offline checks: `[params]` (an inline JSON object or a path to a JSON file, same keys as a `startService --from-json` file), `--set`, `--user-data`, `--user-data-file`, `--resources`, `--subsidyProviders`. Any problem stops before the network.
+1. Offline checks: `[params]` (an inline JSON object or a path to a JSON file, using the `startService --from-json` keys — but **not** the image-defining ones: `template`, `image`, `tag`, `checksum`, `dockerfile` and `additionalDockerFiles` are rejected, since the image comes from the template. The supported overrides are `env`, `duration`, `paymentToken`, `resources`, `userData`/`userDataFile`, `ports`, `cmd`, `entrypoint`, `outputBucketId`, `chainId`, `subsidyProviders`, `accept`, `wait`, `timeout`), `--set`, `--user-data`, `--user-data-file`, `--resources`, `--subsidyProviders`. Any problem stops before the network.
 2. Payment chain: `--chainId` → `params.chainId` → the active chain.
 3. Variables (`userData`), merged later-wins: `params.userData`/`userDataFile` → `--user-data-file` → `--user-data` → `--set`.
 4. Fetch templates and environments from the node.

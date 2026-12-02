@@ -30,7 +30,8 @@ function grab(fn: () => unknown): string {
   throw new Error("expected the call to throw, but it did not");
 }
 
-const TOKEN = "0x0000000000000000000000000000000000000001";
+// Ends in a hex letter so the case-insensitivity test (13a) actually exercises mixed case.
+const TOKEN = "0x000000000000000000000000000000000000000a";
 const OTHER_TOKEN = "0x0000000000000000000000000000000000000009";
 
 const envWith = (cpuPrice: number) => ({
@@ -467,7 +468,7 @@ describe("buildServiceSpec", () => {
 
   it("20: self-contained spec with placeholder for required var", () => {
     const { spec, dockerfileContent } = buildServiceSpec(resolve("llm"));
-    expect(Object.keys(spec).slice(0, 11)).to.deep.equal([
+    expect(Object.keys(spec)).to.deep.equal([
       "env",
       "duration",
       "paymentToken",

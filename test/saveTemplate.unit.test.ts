@@ -55,6 +55,11 @@ const built: any = {
 };
 
 const mode = (p: string) => fs.statSync(p).mode & 0o777;
+// POSIX mode bits are not meaningful on Windows; assert 0600 only where they are.
+const isPosix = process.platform !== "win32";
+const expectMode0600 = (p: string) => {
+  if (isPosix) expect(mode(p)).to.equal(0o600);
+};
 
 describe("Commands.saveTemplate (offline, stubbed node)", function () {
   this.timeout(20000);
@@ -65,6 +70,7 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
   let templates = [web, built];
 
   before(() => {
+    orig.NODE_URL = process.env.NODE_URL;
     process.env.NODE_URL = "http://127.0.0.1:1";
     orig.getServiceTemplates = ProviderInstance.getServiceTemplates;
     orig.getComputeEnvironments = ProviderInstance.getComputeEnvironments;
@@ -78,6 +84,8 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
   after(() => {
     ProviderInstance.getServiceTemplates = orig.getServiceTemplates;
     ProviderInstance.getComputeEnvironments = orig.getComputeEnvironments;
+    if (orig.NODE_URL === undefined) delete process.env.NODE_URL;
+    else process.env.NODE_URL = orig.NODE_URL;
   });
 
   beforeEach(() => {
@@ -94,7 +102,7 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
       chainId: 8996,
     });
     expect(fs.existsSync(out)).to.equal(true);
-    expect(mode(out)).to.equal(0o600);
+    expectMode0600(out);
     const spec = JSON.parse(fs.readFileSync(out, "utf8"));
     expect(spec.image).to.equal("nginx");
     expect(spec.tag).to.equal("alpine");
@@ -104,14 +112,14 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
   it("re-tightens mode to 0600 when overwriting with force", async () => {
     const out = path.join(tmpDir, "web.service.json");
     fs.writeFileSync(out, "{}", { mode: 0o644 });
-    fs.chmodSync(out, 0o644);
+    if (isPosix) fs.chmodSync(out, 0o644);
     await commands.saveTemplate({
       templateId: "web",
       outPath: out,
       chainId: 8996,
       force: true,
     });
-    expect(mode(out)).to.equal(0o600);
+    expectMode0600(out);
   });
 
   it("writes the Dockerfile sibling with mode 0600 and refuses to overwrite it", async () => {
@@ -124,7 +132,7 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
       chainId: 8996,
     });
     expect(fs.existsSync(dockerfile)).to.equal(true);
-    expect(mode(dockerfile)).to.equal(0o600);
+    expectMode0600(dockerfile);
     const spec = JSON.parse(fs.readFileSync(out, "utf8"));
     expect(spec.dockerfile).to.equal("./built.service.Dockerfile");
 
@@ -155,6 +163,6 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
     expect(spec.template).to.equal("web");
     expect(spec).to.not.have.property("image");
     expect(spec).to.not.have.property("ports");
-    expect(mode(out)).to.equal(0o600);
+    expectMode0600(out);
   });
 });

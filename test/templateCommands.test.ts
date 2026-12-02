@@ -85,7 +85,7 @@ describe("template commands (CLI wiring)", function () {
     const f = path.join(dir, "exists.json");
     fs.writeFileSync(f, "");
     try {
-      const { output } = await runRepl([`saveTemplate llm ${f}`, "exit"]);
+      const { output } = await runRepl([`saveTemplate llm "${f}"`, "exit"]);
       expect(output).to.contain(`File already exists: ${f}`);
       expect(fs.readFileSync(f, "utf8")).to.equal("");
     } finally {

@@ -339,16 +339,36 @@ function parseResourcesOption(value: string): { id: string; amount: number }[] {
       (r) =>
         r &&
         typeof r.id === "string" &&
+        r.id.length > 0 &&
         typeof r.amount === "number" &&
         Number.isFinite(r.amount) &&
         r.amount >= 0,
     )
   ) {
     throw new Error(
-      "--resources must be a JSON array of {id, amount} with a finite amount >= 0",
+      "--resources must be a JSON array of {id, amount} with a non-empty id and a finite amount >= 0",
     );
   }
+  // Reject duplicate ids before the node does (same rule as the --from-json resources validator).
+  const ids = new Set<string>();
+  for (const r of parsed) {
+    if (ids.has(r.id)) {
+      throw new Error(`--resources has a duplicate id "${r.id}"`);
+    }
+    ids.add(r.id);
+  }
   return parsed;
+}
+
+// Commander option parser for a positive integer flag. Validates the WHOLE argument (parseInt
+// stops at the first non-digit, e.g. parseInt("12x") === 12) and ignores Commander's previous-value
+// second argument (parseInt would read it as a radix). Returns NaN for anything invalid; callers
+// treat NaN as "not a usable value" (a hard error for duration, "unset" for an optional timeout).
+function intFlag(value: string): number {
+  const v = value.trim();
+  if (!/^\d+$/.test(v)) return NaN;
+  const n = Number(v);
+  return Number.isSafeInteger(n) ? n : NaN;
 }
 
 // The values startTemplate and saveTemplate share. Everything here is offline and throws a
@@ -1786,7 +1806,7 @@ export async function createCLI() {
     .option(
       "-d, --duration <seconds>",
       "Duration in seconds (default 3600)",
-      parseInt,
+      intFlag,
     )
     .option(
       "-t, --token <paymentToken>",
@@ -1832,7 +1852,7 @@ export async function createCLI() {
     .option(
       "--timeout <seconds>",
       "Max seconds to wait for Running (default 600)",
-      parseInt,
+      intFlag,
     )
     .option(
       "--chainId <chainId>",
@@ -1913,7 +1933,7 @@ export async function createCLI() {
     .option(
       "-d, --duration <seconds>",
       "Duration in seconds to write",
-      parseInt,
+      intFlag,
     )
     .option("-t, --token <paymentToken>", "Payment token address to write")
     .option(
@@ -2048,7 +2068,7 @@ export async function createCLI() {
     .option(
       "--timeout <seconds>",
       "Max seconds to wait for Running (default 600)",
-      parseInt,
+      intFlag,
     )
     .option(
       "--chainId <chainId>",

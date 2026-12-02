@@ -309,6 +309,9 @@ export function missingRequiredEnvVars(
   return (t.userConfigurableEnvVars ?? [])
     .filter((v) => v.required === true)
     .filter((v) => {
+      // An inherited property (e.g. a variable literally named "constructor") is not a
+      // user-supplied value, so treat it as missing.
+      if (!Object.prototype.hasOwnProperty.call(userData, v.key)) return true;
       const value = userData[v.key];
       return value === undefined || value === null || value === "";
     })
@@ -392,6 +395,13 @@ export function forcedGpuCountFrom(
   if (!key) return undefined;
   const raw = userData[key];
   if (raw === undefined || raw === null || raw === "") return undefined;
+  // Only a number or numeric string is a GPU count. Reject booleans/arrays/objects before
+  // Number() silently coerces them (Number(true) === 1, Number([2]) === 2).
+  if (typeof raw !== "number" && typeof raw !== "string") {
+    throw new Error(
+      `"${key}" sets the GPU count and must be a whole number >= 1.`,
+    );
+  }
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1) {
     throw new Error(
@@ -599,6 +609,22 @@ function evaluateEnv(
   let shortfalls: { id: string; recommended: number; allocated: number }[] = [];
   if (input.resources) {
     resources = input.resources;
+    // An explicit resource request and the template's GPU-count variable can disagree. Catch it
+    // here rather than booking one GPU width while telling the container another.
+    const gpuCountEnv = gpuRequirementOf(template)?.gpuCountEnv;
+    if (gpuCountEnv && forcedGpuCount !== undefined) {
+      const gpuIds = new Set(
+        (env.resources ?? []).filter((r) => r.type === "gpu").map((r) => r.id),
+      );
+      const requestedGpu = input.resources
+        .filter((r) => gpuIds.has(r.id))
+        .reduce((sum, r) => sum + r.amount, 0);
+      if (requestedGpu !== forcedGpuCount) {
+        return fail(
+          `explicit --resources book ${requestedGpu} GPU(s) but ${gpuCountEnv} is set to ${forcedGpuCount}; make them match or drop one`,
+        );
+      }
+    }
   } else {
     const plan = planTemplateResources(
       template,
@@ -719,7 +745,7 @@ export function resolveTemplateStart(
 
   if (chosen.access === "unknown") {
     notes.push(
-      `Could not verify your access to ${chosen.env.id}: its access list is on a chain with no configured RPC. The node rejects the start (before any payment) if you are not on it.`,
+      `Could not verify your access to ${chosen.env.id}: its access list is on a chain with no configured RPC. If you are not allowed, the node rejects the start — depending on the node this can happen after the escrow deposit and authorization for this service have already been submitted, so confirming may move funds into escrow (reclaimable with withdrawFromEscrow) even though the service never starts.`,
     );
   }
 

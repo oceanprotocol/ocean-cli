@@ -3,6 +3,7 @@ import fs from "fs";
 import os, { homedir } from "os";
 import path from "path";
 import { runCommand } from "./util.js";
+import { loadServiceSpec } from "../src/jobSpec.js";
 
 /**
  * Service-on-Demand (Service-on-Demand) end-to-end flow.
@@ -123,7 +124,7 @@ describe("Ocean CLI Service-on-Demand", function () {
     let output: string;
     try {
       output = await runCommand(
-        `npm run cli saveTemplate ${template.id} ${file}`,
+        `npm run cli saveTemplate ${template.id} "${file}"`,
       );
     } catch (e: any) {
       // A stock node may have no environment able to run its own templates.
@@ -139,6 +140,8 @@ describe("Ocean CLI Service-on-Demand", function () {
       throw e;
     }
     expect(output).to.contain("Saved template");
+    // The saved file must be accepted by the --from-json loader (validation only, no start).
+    expect(() => loadServiceSpec(file)).to.not.throw();
     const spec = JSON.parse(fs.readFileSync(file, "utf8"));
     expect(spec.image).to.equal(template.image);
     expect(spec.env).to.be.a("string");
@@ -150,7 +153,7 @@ describe("Ocean CLI Service-on-Demand", function () {
     // not because of some unrelated error.
     let refusal = "";
     try {
-      await runCommand(`npm run cli saveTemplate ${template.id} ${file}`);
+      await runCommand(`npm run cli saveTemplate ${template.id} "${file}"`);
     } catch (e: any) {
       refusal =
         String(e?.stdout ?? "") +

@@ -19,6 +19,9 @@ export interface ResourceRequest {
 
 export type ComputeInputEntry = string | Record<string, unknown>;
 
+/** Owner-supplied service labels: a flat bag of scalars (node rule, 1 KB cap). */
+export type ServiceMetadata = Record<string, string | number | boolean>;
+
 /** Validated startCompute / startFreeCompute file. */
 export interface ComputeSpec {
   datasets: ComputeInputEntry[];
@@ -53,6 +56,7 @@ export interface ServiceSpec {
   resources?: ResourceRequest[];
   userData?: Record<string, unknown>;
   userDataFile?: string;
+  metadata?: ServiceMetadata;
   chainId?: number;
   subsidyProviders?: string[];
   accept?: boolean;
@@ -94,6 +98,7 @@ export interface ServiceFileInputs {
   resources?: string;
   userDataInline?: string;
   userDataFilePath?: string;
+  metadata?: ServiceMetadata;
   accept?: boolean;
   wait?: boolean;
   timeout?: number;
@@ -120,6 +125,76 @@ export function expandHome(p: string): string {
   if (p === "~") return os.homedir();
   if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
   return p;
+}
+
+// Same limit and shape rule the node applies (isJobMetadataSizeValid): a plain object whose
+// values are all string/number/boolean, JSON-serialized to at most 1024 characters.
+export const MAX_SERVICE_METADATA_SIZE = 1024;
+
+/** Why `v` is not valid service metadata, or undefined when it is. */
+export function serviceMetadataError(v: unknown): string | undefined {
+  if (!isPlainObject(v)) {
+    return `must be a JSON object of string/number/boolean values (got ${typeName(v)})`;
+  }
+  for (const [key, value] of Object.entries(v)) {
+    if (
+      typeof value !== "string" &&
+      typeof value !== "boolean" &&
+      !(typeof value === "number" && Number.isFinite(value))
+    ) {
+      return `value of "${key}" must be a string, number or boolean (got ${typeName(value)})`;
+    }
+  }
+  const size = JSON.stringify(v).length;
+  if (size > MAX_SERVICE_METADATA_SIZE) {
+    return `must be at most ${MAX_SERVICE_METADATA_SIZE} characters as JSON (got ${size})`;
+  }
+  return undefined;
+}
+
+/**
+ * The labels a start from a catalogue template carries automatically, so the dashboard names the
+ * exact template instead of guessing from the image (bundles and curated models share their parent
+ * service's image). Same vocabulary and rule as the dashboard's own launches (nodes-dashboard
+ * service-metadata.ts + isBundle): a bundle or curated model with a parent `service` is "template",
+ * any other catalogue entry is "service"; `appId` is the template id.
+ */
+export function templateServiceMetadata(template: {
+  id: string;
+  kind?: unknown;
+  service?: unknown;
+}): ServiceMetadata {
+  const bundled =
+    (template.kind === "bundle" || template.kind === "curated") &&
+    typeof template.service === "string" &&
+    template.service.length > 0;
+  return { appType: bundled ? "template" : "service", appId: template.id };
+}
+
+/** The metadata a start sends: a template's own labels, then --metadata keys on top. */
+export function serviceStartMetadata(
+  template: { id: string; kind?: unknown; service?: unknown } | undefined,
+  user: ServiceMetadata | undefined,
+): ServiceMetadata | undefined {
+  return template ? { ...templateServiceMetadata(template), ...user } : user;
+}
+
+/** Parse a --metadata option value. Throws a plain Error naming the flag. */
+export function parseServiceMetadata(
+  name: string,
+  value: string,
+): ServiceMetadata {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(
+      `${name} must be a JSON object, e.g. '{"appType":"template","appId":"my-template"}'`,
+    );
+  }
+  const problem = serviceMetadataError(parsed);
+  if (problem) throw new Error(`${name} ${problem}`);
+  return parsed as ServiceMetadata;
 }
 
 function editDistance(a: string, b: string): number {
@@ -346,6 +421,17 @@ class Fields {
     return ok ? out : undefined;
   }
 
+  metadata(key: string): ServiceMetadata | undefined {
+    const v = this.get(key);
+    if (v === undefined) return undefined;
+    const problem = serviceMetadataError(v);
+    if (problem) {
+      this.err(key, problem);
+      return undefined;
+    }
+    return v as ServiceMetadata;
+  }
+
   /** A path key: resolves against baseDir and checks the file exists. */
   file(key: string, baseDir: string): string | undefined {
     const v = this.string(key);
@@ -464,6 +550,7 @@ const SERVICE_KEYS = [
   "resources",
   "userData",
   "userDataFile",
+  "metadata",
   "chainId",
   "subsidyProviders",
   "accept",
@@ -716,6 +803,7 @@ export function validateServiceSpec(
     resources: f.resources("resources"),
     userData,
     userDataFile,
+    metadata: f.metadata("metadata"),
     chainId: f.integer("chainId"),
     subsidyProviders: f.subsidyProviders("subsidyProviders"),
     accept: f.boolean("accept"),
@@ -783,6 +871,7 @@ export function serviceSpecToInputs(spec: ServiceSpec): ServiceFileInputs {
     userDataInline:
       spec.userData !== undefined ? JSON.stringify(spec.userData) : undefined,
     userDataFilePath: spec.userDataFile,
+    metadata: spec.metadata,
     accept: spec.accept,
     wait: spec.wait,
     timeout: spec.timeout,

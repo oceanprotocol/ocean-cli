@@ -13,6 +13,11 @@ import {
   loadServiceSpec,
   formatSpecErrors,
   expandHome,
+  parseServiceMetadata,
+  serviceMetadataError,
+  serviceStartMetadata,
+  templateServiceMetadata,
+  MAX_SERVICE_METADATA_SIZE,
   SpecError,
 } from "../src/jobSpec.js";
 import { parseComputeInput } from "../src/helpers.js";
@@ -370,6 +375,94 @@ describe("jobSpec", function () {
       expect(r.value!.wait).to.equal(false);
       expect(r.value!.timeout).to.equal(30);
     });
+
+    it("53 metadata: flat scalars accepted", () => {
+      const metadata = { appType: "template", appId: "t", n: 1, ok: true };
+      const r = v(base({ metadata }));
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.metadata).to.deep.equal(metadata);
+    });
+
+    for (const [label, bad] of [
+      ["array", ["a"]],
+      ["string", "x"],
+      ["nested object", { a: { b: 1 } }],
+      ["array value", { a: [1] }],
+    ] as const) {
+      it(`54 metadata ${label} rejected`, () => {
+        expect(paths(v(base({ metadata: bad })))).to.include("metadata");
+      });
+    }
+
+    it("55 metadata over the node's 1 KB cap rejected", () => {
+      const r = v(
+        base({ metadata: { k: "x".repeat(MAX_SERVICE_METADATA_SIZE) } }),
+      );
+      expect(msgOf(r, "metadata")).to.contain("at most 1024");
+    });
+  });
+
+  describe("service metadata (--metadata)", () => {
+    it("56 parses a flat object", () => {
+      expect(
+        parseServiceMetadata("--metadata", '{"appType":"service","appId":"b"}'),
+      ).to.deep.equal({ appType: "service", appId: "b" });
+    });
+
+    it("57 rejects invalid JSON naming the flag", () => {
+      expect(() => parseServiceMetadata("--metadata", "{bad")).to.throw(
+        /--metadata must be a JSON object/,
+      );
+    });
+
+    it("58 rejects non-scalar values naming the key", () => {
+      expect(() => parseServiceMetadata("--metadata", '{"a":null}')).to.throw(
+        /value of "a"/,
+      );
+    });
+
+    it("61 template labels follow the dashboard rule", () => {
+      expect(
+        templateServiceMetadata({ id: "c", kind: "curated", service: "vllm" }),
+      ).to.deep.equal({ appType: "template", appId: "c" });
+      expect(
+        templateServiceMetadata({ id: "b", kind: "bundle", service: "comfyui" }),
+      ).to.deep.equal({ appType: "template", appId: "b" });
+      // A bare service, a pre-kind template, or a bundle without a parent service.
+      for (const t of [
+        { id: "vllm", kind: "service" },
+        { id: "jupyter" },
+        { id: "x", kind: "bundle", service: "" },
+      ]) {
+        expect(templateServiceMetadata(t)).to.deep.equal({
+          appType: "service",
+          appId: t.id,
+        });
+      }
+    });
+
+    it("62 start metadata: template labels, --metadata on top", () => {
+      const t = { id: "c", kind: "curated", service: "vllm" };
+      expect(serviceStartMetadata(t, undefined)).to.deep.equal({
+        appType: "template",
+        appId: "c",
+      });
+      expect(
+        serviceStartMetadata(t, { appId: "override", team: "qa" }),
+      ).to.deep.equal({ appType: "template", appId: "override", team: "qa" });
+      // An --image start carries only what the user passed.
+      expect(serviceStartMetadata(undefined, undefined)).to.equal(undefined);
+      expect(serviceStartMetadata(undefined, { a: 1 })).to.deep.equal({ a: 1 });
+    });
+
+    it("59 size limit matches the node (JSON length <= 1024)", () => {
+      // {"k":"..."} is 8 characters of overhead.
+      const fits = { k: "x".repeat(MAX_SERVICE_METADATA_SIZE - 8) };
+      expect(JSON.stringify(fits).length).to.equal(MAX_SERVICE_METADATA_SIZE);
+      expect(serviceMetadataError(fits)).to.equal(undefined);
+      const over = { k: "x".repeat(MAX_SERVICE_METADATA_SIZE - 7) };
+      expect(serviceMetadataError(over)).to.contain("at most 1024");
+    });
   });
 
   describe("serviceSpecToInputs", () => {
@@ -398,6 +491,13 @@ describe("jobSpec", function () {
       expect(JSON.parse(i.resources!)).to.deep.equal([
         { id: "cpu", amount: 1 },
       ]);
+    });
+
+    it("60 maps metadata", () => {
+      const i = toInputs(
+        base({ metadata: { appType: "template", appId: "t" } }),
+      );
+      expect(i.metadata).to.deep.equal({ appType: "template", appId: "t" });
     });
 
     it("43 inline additionalDockerFiles", () => {

@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { homedir } from "os";
 import { JsonRpcProvider, ethers } from "ethers";
-import { runCommand, runCommandAs, projectRoot } from "./util.js";
+import { runCommand, runCommandAs, projectRoot, execPromise } from "./util.js";
 
 describe("Ocean CLI Persistent Storage", function () {
   this.timeout(200000);
@@ -109,6 +109,127 @@ describe("Ocean CLI Persistent Storage", function () {
       `npm run cli listFilesInBucket ${bucketId}`,
     );
     expect(output).to.include(fileName);
+  });
+
+  it("Alice should download the file and get back the original bytes", async function () {
+    const downloadDir = path.join(projectRoot, "tmp-storage-download");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const downloadedPath = path.join(downloadDir, fileName);
+    try {
+      const output = await runCommand(
+        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
+      );
+      expect(output).to.match(/downloaded/i);
+      expect(fs.existsSync(downloadedPath)).to.equal(true);
+      const downloaded = fs.readFileSync(downloadedPath).toString("utf-8");
+      expect(downloaded).to.equal("hello from alice");
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  // NOTE: the `offset>0` resume path is intentionally NOT integration-tested.
+  // It relies on the node honoring an HTTP `Range` request (206 Partial
+  // Content); the Barge node used in CI returns 200 (full body) instead, and
+  // ocean.js throws "range request was not honored". The command handles that
+  // gracefully (surfaces the error, keeps the partial file, prints a resume
+  // hint), but a round-trip assertion can't pass against a non-range node, so
+  // resume is left as a documented passthrough for nodes that support ranges.
+
+  it("offset 0 overwrites a stale same-named file", async function () {
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-overwrite");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const downloadedPath = path.join(downloadDir, fileName);
+    try {
+      fs.writeFileSync(downloadedPath, "STALE-GARBAGE-LONGER-THAN-THE-FILE");
+      const output = await runCommand(
+        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
+      );
+      expect(output).to.match(/downloaded/i);
+      const downloaded = fs.readFileSync(downloadedPath).toString("utf-8");
+      expect(downloaded).to.equal("hello from alice");
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  it("downloading a nonexistent file writes no output file", async function () {
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-missing");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const missingName = "does-not-exist.txt";
+    const downloadedPath = path.join(downloadDir, missingName);
+    try {
+      // The download fails before any bytes are written; the CLI logs to
+      // stderr and exits 0, so stdout must not claim success. Depending on
+      // where ocean.js throws (before returning the stream, or on first chunk)
+      // either no file appears or an empty one does — accept both, but never a
+      // file with content.
+      const output = await runCommand(
+        `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
+      );
+      expect(output).to.not.match(/downloaded/i);
+      if (fs.existsSync(downloadedPath)) {
+        expect(fs.statSync(downloadedPath).size).to.equal(0);
+      }
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not suggest resume for an untouched stale file when the download fails before writing", async function () {
+    // Regression: offset 0 + a pre-existing unrelated file + a download that
+    // fails before the output is opened (missing remote file) must NOT report
+    // the stale file as a resumable partial, or a follow-up `offset` would
+    // append the remote tail onto stale content and corrupt it.
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-stale");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const missingName = "does-not-exist-stale.txt";
+    const stalePath = path.join(downloadDir, missingName);
+    try {
+      fs.writeFileSync(stalePath, "WRONG!"); // 6 bytes, unrelated to the bucket
+      // The CLI prints to stderr and exits 0, so capture stderr directly.
+      const { stdout, stderr } = await execPromise(
+        `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
+        { cwd: projectRoot },
+      );
+      expect(stdout).to.not.match(/downloaded/i);
+      // The core fix: a stale, unrelated file is never advertised as resumable.
+      expect(stderr).to.not.match(/Resume with offset/i);
+      // Integrity: the file never received remote bytes. Depending on where the
+      // lib throws it is either untouched ("WRONG!") or truncated to empty if
+      // offset-0 opened the stream first — never appended/corrupted.
+      const after = fs.existsSync(stalePath)
+        ? fs.readFileSync(stalePath).toString("utf-8")
+        : "";
+      expect(after).to.not.match(/alice/i);
+      expect(["WRONG!", ""]).to.include(after);
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not suggest resume when the output cannot be opened for writing", async function () {
+    // Regression: the output open fails AFTER the provider returns a stream.
+    // A directory sitting where the output file would go makes the "w" open
+    // fail with EISDIR (robust regardless of uid, unlike a chmod 0o444 file
+    // that root could still write). The untouched directory must not be
+    // reported as a resumable partial.
+    const downloadDir = path.join(projectRoot, "tmp-storage-download-openfail");
+    fs.mkdirSync(downloadDir, { recursive: true });
+    const outPath = path.join(downloadDir, fileName);
+    fs.mkdirSync(outPath, { recursive: true }); // occupy the output path
+    try {
+      const { stdout, stderr } = await execPromise(
+        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
+        { cwd: projectRoot },
+      );
+      expect(stdout).to.not.match(/downloaded/i);
+      expect(stderr).to.not.match(/Resume with offset/i);
+      // The pre-existing entry is untouched (still a directory).
+      expect(fs.statSync(outPath).isDirectory()).to.equal(true);
+    } finally {
+      fs.rmSync(downloadDir, { recursive: true, force: true });
+    }
   });
 
   it("Alice should delete the file from the bucket", async function () {

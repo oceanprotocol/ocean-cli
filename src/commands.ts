@@ -2753,18 +2753,39 @@ export class Commands {
   }
 
   // Writes a 0600 file atomically: content goes to a fresh temp file (created 0600, so it never
-  // inherits an existing file's looser permissions) which is then renamed over the destination.
+  // inherits an existing file's looser permissions) which is then published to the destination.
   // Secret content is never exposed through a world-readable file, and a failed write never
   // half-replaces the target (the error propagates, so no "saved" message is printed).
-  private writePrivateFile(destPath: string, content: string): void {
+  // When `force` is false the publish is a `link` (atomic create-if-absent: it fails with EEXIST
+  // if the destination already exists), which closes the TOCTOU window the caller's earlier
+  // existence check cannot. When `force` is true it is a `rename` (atomic replace).
+  private writePrivateFile(
+    destPath: string,
+    content: string,
+    force: boolean,
+  ): void {
     const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.floor(
       Math.random() * 1e9,
     )}`;
     fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
     try {
-      fs.renameSync(tmpPath, destPath);
+      if (force) {
+        fs.renameSync(tmpPath, destPath);
+      } else {
+        fs.linkSync(tmpPath, destPath);
+        fs.rmSync(tmpPath, { force: true });
+      }
     } catch (e) {
       fs.rmSync(tmpPath, { force: true });
+      if (
+        !force &&
+        (e as NodeJS.ErrnoException).code === "EEXIST"
+      ) {
+        throw new Error(
+          `File already exists: ${destPath}. Pass --force to overwrite it.`,
+          { cause: e },
+        );
+      }
       throw e;
     }
   }
@@ -2831,7 +2852,7 @@ export class Commands {
 
     if (dockerfileContent !== undefined) {
       // The Dockerfile must be on disk for validateServiceSpec to accept the relative path below.
-      this.writePrivateFile(dockerfilePath, dockerfileContent);
+      this.writePrivateFile(dockerfilePath, dockerfileContent, opts.force === true);
     }
 
     // Guarantee the file loads with `startService --from-json`.
@@ -2846,7 +2867,11 @@ export class Commands {
       );
     }
 
-    this.writePrivateFile(opts.outPath, JSON.stringify(spec, null, 2) + "\n");
+    this.writePrivateFile(
+      opts.outPath,
+      JSON.stringify(spec, null, 2) + "\n",
+      opts.force === true,
+    );
 
     console.log(
       chalk.green(

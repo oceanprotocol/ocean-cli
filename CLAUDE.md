@@ -203,7 +203,12 @@ service file resolve against the file's directory. `jobSpec.ts` also exposes
 `validateServiceSpec(raw, {baseDir, partial})` (partial mode drops the env/duration/paymentToken
 and template-or-image requirements, for `startTemplate`'s `[params]`), `loadServiceOverrides`
 (an inline JSON object or a path, same keys as a service file, none required) and the
-`outputBucketId` key.
+`outputBucketId` key. Note `loadServiceOverrides` *parses* every service-file key, but the
+`startTemplate` action then **rejects** the image-defining ones (`template`, `image`, `tag`,
+`checksum`, `dockerfile`, `additionalDockerFiles`) — the image always comes from the template, so
+`[params]` only overrides the non-image fields (`env`, `duration`, `paymentToken`, `resources`,
+`userData`/`userDataFile`, `ports`, `cmd`, `entrypoint`, `outputBucketId`, `chainId`,
+`subsidyProviders`, `accept`, `wait`, `timeout`).
 
 ### Service templates (`src/templateHelpers.ts`)
 

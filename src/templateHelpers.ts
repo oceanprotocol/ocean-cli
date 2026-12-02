@@ -745,7 +745,7 @@ export function resolveTemplateStart(
 
   if (chosen.access === "unknown") {
     notes.push(
-      `Could not verify your access to ${chosen.env.id}: its access list is on a chain with no configured RPC. If you are not allowed, the node rejects the start — depending on the node this can happen after the escrow deposit and authorization for this service have already been submitted, so confirming may move funds into escrow (reclaimable with withdrawFromEscrow) even though the service never starts.`,
+      `Could not verify your access to ${chosen.env.id}: its access list could not be read (no RPC configured for its chain, or the read failed). If you are not allowed, the node rejects the start — depending on the node this can happen after the escrow deposit and authorization for this service have already been submitted, so confirming may move funds into escrow (reclaimable with withdrawFromEscrow) even though the service never starts.`,
     );
   }
 

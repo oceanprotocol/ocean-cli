@@ -165,4 +165,30 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
     expect(spec).to.not.have.property("ports");
     expectMode0600(out);
   });
+
+  it("refuses atomically if the destination appears after the existence check (no truncation)", async () => {
+    const out = path.join(tmpDir, "web.service.json");
+    fs.writeFileSync(out, "PRE-EXISTING", { mode: 0o600 });
+    // Simulate the TOCTOU window: force the early existence check to see nothing, while the file
+    // is actually present when the atomic publish runs. The link-based publish must refuse to
+    // overwrite, not truncate the existing file.
+    const origExists = fs.existsSync;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (fs as any).existsSync = () => false;
+    let refused = "";
+    try {
+      await commands.saveTemplate({
+        templateId: "web",
+        outPath: out,
+        chainId: 8996,
+      });
+    } catch (e) {
+      refused = (e as Error).message;
+    } finally {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (fs as any).existsSync = origExists;
+    }
+    expect(refused).to.contain("already exists");
+    expect(fs.readFileSync(out, "utf8")).to.equal("PRE-EXISTING");
+  });
 });

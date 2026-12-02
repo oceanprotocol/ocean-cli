@@ -339,7 +339,7 @@ function parseResourcesOption(value: string): { id: string; amount: number }[] {
       (r) =>
         r &&
         typeof r.id === "string" &&
-        r.id.length > 0 &&
+        r.id.trim() !== "" &&
         typeof r.amount === "number" &&
         Number.isFinite(r.amount) &&
         r.amount >= 0,
@@ -1894,10 +1894,15 @@ export async function createCLI() {
       if (paymentChainId === null) return;
 
       // 3. Resolve against the node and start.
-      // parseInt gives NaN for a non-numeric --timeout; treat that as "not given".
-      const cliTimeout = Number.isFinite(options.timeout)
-        ? options.timeout
-        : undefined;
+      // A supplied --timeout must be a positive integer (intFlag yields NaN for a non-numeric
+      // value); reject "bad"/0/negative rather than silently falling back to the file/default.
+      if (
+        options.timeout !== undefined &&
+        (!Number.isInteger(options.timeout) || options.timeout <= 0)
+      ) {
+        throw new Error("--timeout must be a positive integer number of seconds.");
+      }
+      const cliTimeout = options.timeout;
       await commands.startTemplate({
         templateId,
         chainId: paymentChainId,
@@ -2150,6 +2155,17 @@ export async function createCLI() {
       if (!Number.isInteger(serviceDuration) || serviceDuration <= 0) {
         console.error(
           chalk.red("Duration must be a positive integer number of seconds."),
+        );
+        return;
+      }
+      // A supplied --timeout must be a positive integer (intFlag yields NaN for a non-numeric
+      // value); reject it rather than silently using the file/default.
+      if (
+        options.timeout !== undefined &&
+        (!Number.isInteger(options.timeout) || options.timeout <= 0)
+      ) {
+        console.error(
+          chalk.red("--timeout must be a positive integer number of seconds."),
         );
         return;
       }

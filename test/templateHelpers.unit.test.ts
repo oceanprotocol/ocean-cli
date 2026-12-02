@@ -308,6 +308,39 @@ describe("resolveTemplateStart", () => {
     expect(r.cost).to.equal(120);
   });
 
+  it("17a: explicit resources that disagree with gpuCountEnv are rejected", () => {
+    const msg = grab(() =>
+      resolveTemplateStart({
+        ...base,
+        envId: "envA",
+        resources: [
+          { id: "cpu", amount: 2 },
+          { id: "gpu0", amount: 1 },
+        ],
+        userData: { PASS: "secret", TP: "2" },
+      }),
+    );
+    expect(msg).to.contain("book 1 GPU(s)");
+    expect(msg).to.contain("TP is set to 2");
+  });
+
+  it("17b: explicit resources that match gpuCountEnv are accepted verbatim", () => {
+    const r = resolveTemplateStart({
+      ...base,
+      envId: "envA",
+      resources: [
+        { id: "cpu", amount: 2 },
+        { id: "gpu0", amount: 1 },
+      ],
+      userData: { PASS: "secret", TP: "1" },
+    });
+    expect(r.resources).to.deep.equal([
+      { id: "cpu", amount: 2 },
+      { id: "gpu0", amount: 1 },
+    ]);
+    expect(r.userData.TP).to.equal("1");
+  });
+
   it("18: a minimal template gets a minimal request", () => {
     const r = resolveTemplateStart({ ...base, templateId: "web" });
     expect(r.resources).to.deep.equal([

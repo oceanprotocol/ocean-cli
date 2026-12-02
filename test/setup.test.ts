@@ -81,6 +81,22 @@ describe("Ocean CLI Setup", function () {
         expect(stdout).to.contain("Check if user(s) are on an access list");
         expect(stdout).to.contain("removeFromAccessList");
         expect(stdout).to.contain("Remove user(s) from an access list");
+        // Admin commands. Assert the description text too — the bare command
+        // names appear as substrings elsewhere (e.g. "indexer" inside other
+        // lines), so name-only checks could pass even if a command were missing.
+        expect(stdout).to.contain("getNodeStatus (nodeStatus)");
+        expect(stdout).to.contain("setMaintenance (maintenance)");
+        expect(stdout).to.contain("Admin: turn node maintenance");
+        expect(stdout).to.contain("getNodeConfig (fetchConfig)");
+        expect(stdout).to.contain("setNodeConfig (pushConfig)");
+        expect(stdout).to.contain("Admin: download node logs");
+        expect(stdout).to.contain("Admin: fetch a single node log entry by id");
+        expect(stdout).to.contain("Admin: reindex a single transaction");
+        expect(stdout).to.contain("Admin: reset and reindex a whole chain");
+        expect(stdout).to.contain("Admin: start or stop the node indexer thread");
+        expect(stdout).to.contain("Admin: stop any compute job regardless of owner");
+        expect(stdout).to.contain("Admin: transfer collected fees");
+        expect(stdout).to.contain("Admin: stop the node process");
 
         done();
       } catch (assertionError) {

@@ -5,13 +5,24 @@ import { ProviderInstance } from "@oceanprotocol/lib";
 // command over `POST /directCommand`), not a raw `fetch` to the root endpoint, so
 // this is immune to the ocean-node #1622 root-endpoint rename (`nodeId`/
 // `providerAddress`/`nodePublicKey`/`software` are gone; the status object exposes
-// `id`/`address`/`publicKey`). It runs over the node's HTTP API, which is up in
-// both CI transport legs; the P2P transport itself is exercised by the full
-// system-test suite (which runs the CLI with NODE_URL set to the node's peer id).
+// `id`/`address`/`publicKey`). Every test here hits the node's HTTP API directly
+// (hardcoded 127.0.0.1:8001), so it belongs to the HTTP transport leg only. In the
+// P2P leg CI sets NODE_URL to the node's peer id; we skip there, since re-running an
+// HTTP smoke check over the P2P leg adds no coverage — the P2P transport itself is
+// exercised by the CLI-driven system-test flows (which dial the node by peer id).
 const NODE_HTTP = "http://127.0.0.1:8001";
+
+// HTTP leg = NODE_URL is an http(s) URL (CI's http leg) or unset (local default).
+// A bare peer id / multiaddr means the P2P leg, where this file is skipped.
+const IS_HTTP_LEG =
+  !process.env.NODE_URL || /^https?:\/\//i.test(process.env.NODE_URL);
 
 describe("Ocean Node status (via getNodeStatus)", function () {
   this.timeout(30_000);
+
+  before(function () {
+    if (!IS_HTTP_LEG) this.skip();
+  });
 
   it("should return the full node status object", async () => {
     // `publicKey`/`supportedStorage`/`uptime`/`platform`/`codeHash` are only
@@ -51,7 +62,11 @@ describe("Ocean Node status (via getNodeStatus)", function () {
   });
 });
 
-describe("getP2PPeers Endpoint", () => {
+describe("getP2PPeers Endpoint", function () {
+  before(function () {
+    if (!IS_HTTP_LEG) this.skip();
+  });
+
   it("should return correct status", async () => {
     const response = await fetch("http://localhost:8001/getP2PPeers");
     const responseBody = await response.json();
@@ -61,7 +76,11 @@ describe("getP2PPeers Endpoint", () => {
   });
 });
 
-describe("Direct Command Endpoint", () => {
+describe("Direct Command Endpoint", function () {
+  before(function () {
+    if (!IS_HTTP_LEG) this.skip();
+  });
+
   it("should return correct status", async () => {
     const response = await fetch("http://localhost:8001/logs", {
       method: "POST",

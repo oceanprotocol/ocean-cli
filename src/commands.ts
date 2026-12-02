@@ -4200,69 +4200,6 @@ export class Commands {
     }
   }
 
-  public async downloadNodeLogs(args: string[]): Promise<void> {
-    try {
-      const outputLocation = args[0];
-      const last = args[1];
-      let from = args[2];
-      let to = args[3];
-      const maxLogs = args[4]
-        ? Math.min(parseInt(args[4], 10), 1000)
-        : undefined;
-
-      if (!outputLocation) {
-        console.error(chalk.red("Output location is required"));
-        return;
-      }
-
-      if (!fs.existsSync(outputLocation)) {
-        console.error(
-          chalk.red(`Output directory does not exist: ${outputLocation}`),
-        );
-        return;
-      }
-
-      if (last && (from || to)) {
-        console.error(chalk.red("Use either --last or --from/--to, not both"));
-        return;
-      }
-
-      if ((from && !to) || (!from && to)) {
-        console.error(
-          chalk.red(
-            "Both --from and --to are required when specifying a time range",
-          ),
-        );
-        return;
-      }
-
-      if (!last && !from && !to) {
-        to = `${Date.now()}`;
-        from = `${Date.now() - 60 * 60 * 1000}`; // default: last 1 hour
-      }
-
-      if (last) {
-        to = `${Date.now()}`;
-        from = `${Date.now() - parseInt(last, 10) * 60 * 60 * 1000}`;
-      }
-
-      const logs = await ProviderInstance.downloadNodeLogs(
-        this.oceanNodeUrl,
-        this.signer,
-        from,
-        to,
-        maxLogs,
-      );
-
-      const text = JSON.stringify(logs, null, 2);
-      const outputPath = `${outputLocation}/logs.json`;
-      fs.writeFileSync(outputPath, text);
-      console.log(chalk.green(`Logs saved to ${outputPath}`));
-    } catch (error) {
-      console.error(chalk.red("Error downloading node logs: "), error);
-    }
-  }
-
   public async createBucket(args: string[]): Promise<void> {
     try {
       const accessListAddress = args[1];

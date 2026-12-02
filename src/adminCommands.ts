@@ -17,8 +17,38 @@ import { createInterface } from "readline/promises";
 import { Signer, isAddress, ZeroAddress } from "ethers";
 import { ProviderInstance, NodeStatus } from "@oceanprotocol/lib";
 import { validateNode, nodeChainIds } from "./nodeConnection.js";
+import { out } from "./output.js";
+import {
+  renderNodeStatus,
+  renderNodeConfig,
+  renderNodeLog,
+} from "./renderers/admin.js";
 
 const STATUS_TIMEOUT_MS = 30_000;
+
+/** Key names whose values are secrets and must never reach stdout (human or JSON). */
+const SECRET_KEY_RE = /key|secret|password|token|mnemonic|private|credential/i;
+
+/**
+ * Deep copy of a node config with secret-looking values replaced by "<hidden>".
+ * Applied to the value returned to the JSON envelope so `getNodeConfig
+ * --output-format json` does not leak RPC API keys / DB creds that the human
+ * renderer masks. The full config is still available via `--file` (written 0600).
+ */
+export function maskConfigSecrets(value: unknown): unknown {
+  const walk = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        out[k] = SECRET_KEY_RE.test(k) ? "<hidden>" : walk(val);
+      }
+      return out;
+    }
+    return v;
+  };
+  return walk(value);
+}
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -177,7 +207,7 @@ export async function assertLikelyAdmin(
     );
   }
   if (standing === "maybe") {
-    console.log(
+    out.info(
       chalk.yellow(
         "Not in ALLOWED_ADMINS; the node will check its admin access lists.",
       ),
@@ -248,11 +278,21 @@ export async function confirmOrAbort(
   question: string,
   accept?: string | boolean,
 ): Promise<boolean> {
-  for (const line of lines) console.log(chalk.yellow(line));
+  for (const line of lines) out.info(chalk.yellow(line));
 
   if (accept === true || accept === "true") {
-    console.log(chalk.cyan("Auto-confirm enabled with --accept."));
+    out.info(chalk.cyan("Auto-confirm enabled with --accept."));
     return true;
+  }
+
+  // JSON mode cannot prompt: require --accept and fail with a machine-readable code.
+  if (out.isJson()) {
+    out.fail(
+      "CONFIRMATION_REQUIRED",
+      'Pass "--accept true" to run this command with --output-format json.',
+      { preview: lines },
+    );
+    return false;
   }
 
   if (!process.stdin.isTTY) {
@@ -267,7 +307,7 @@ export async function confirmOrAbort(
       .trim()
       .toLowerCase();
     if (answer === "y" || answer === "yes") return true;
-    console.log(chalk.red("Canceled."));
+    out.fail("CANCELLED", "Canceled.");
     return false;
   } finally {
     rl.close();
@@ -377,7 +417,7 @@ export async function downloadNodeLogs(
       if (p === MAX_PAGES) hitCap = true;
     }
     if (hitCap) {
-      console.log(
+      out.info(
         chalk.yellow(
           `Stopped after ${MAX_PAGES} pages; there may be more logs.`,
         ),
@@ -410,10 +450,10 @@ export async function downloadNodeLogs(
   fs.mkdirSync(outDir, { recursive: true });
   const file = path.join(outDir, "logs.json");
   fs.writeFileSync(file, JSON.stringify(logs, null, 2));
-  console.log(chalk.green(`${logs.length} log entries saved to ${file}`));
+  out.info(chalk.green(`${logs.length} log entries saved to ${file}`));
 
   if (!all && logs.length === max) {
-    console.log(
+    out.info(
       chalk.yellow(
         `Result hit the --maxLogs limit (${max}); there may be more. Use --page or --all.`,
       ),
@@ -433,7 +473,7 @@ export async function getNodeLog(
   const log = await callNode("getNodeLog", () =>
     ProviderInstance.getNodeLog(nodeUrl, signer, id),
   );
-  console.log(JSON.stringify(log, null, 2));
+  if (!out.isJson()) out.info(renderNodeLog(log));
   return log;
 }
 
@@ -447,73 +487,11 @@ export async function getNodeStatus(
   const address = await signer.getAddress();
   const standing = adminStanding(status, address);
 
-  const bold = chalk.bold;
-  console.log(`${bold("Node:")}        ${status.id}`);
-  console.log(`${bold("Address:")}     ${status.address}`);
-  console.log(`${bold("Version:")}     ${status.version}`);
-  console.log(`${bold("Transports:")}  http=${status.http} p2p=${status.p2p}`);
-  console.log(`${bold("Chains:")}      ${nodeChainIds(status).join(", ")}`);
-
-  let maintenanceLine: string;
-  if (status.maintenance === undefined) {
-    maintenanceLine = "unknown (older node)";
-  } else if (status.maintenance.enabled) {
-    maintenanceLine = chalk.yellow("ENABLED");
-  } else {
-    maintenanceLine = "disabled";
-  }
-  console.log(`${bold("Maintenance:")} ${maintenanceLine}`);
-
-  if (detailed && status.maintenance) {
-    const m = status.maintenance;
-    if (m.runningComputeJobs !== undefined) {
-      console.log(`  running compute jobs: ${m.runningComputeJobs}`);
-    }
-    if (m.runningServices !== undefined) {
-      console.log(`  running services:     ${m.runningServices}`);
-    }
-    if (m.latestExpectedEndTime !== undefined && m.latestExpectedEndTime > 0) {
-      console.log(
-        `  expected drain by:    ${new Date(
-          m.latestExpectedEndTime * 1000,
-        ).toISOString()}`,
-      );
-    }
-  }
-
-  const admins = status.allowedAdmins?.addresses ?? [];
-  console.log(`${bold("Admins:")}      ${admins.join(", ") || "none"}`);
-  const accessLists = status.allowedAdmins?.accessLists;
-  if (hasAdminAccessList(accessLists)) {
-    // Per-chain map { chainId: contractAddress[] } (or a legacy flat array).
-    console.log(
-      `${bold("Admin access lists:")} ${JSON.stringify(accessLists)}`,
-    );
-  }
-
-  const youLabel =
-    standing === "direct"
-      ? "admin"
-      : standing === "maybe"
-        ? "possibly (access list)"
-        : "not an admin";
-  console.log(`${bold(`You (${address}):`)} ${youLabel}`);
-
-  if (detailed && Array.isArray(status.c2dClusters)) {
-    for (const cluster of status.c2dClusters) {
-      const c = cluster as {
-        hash?: string;
-        type?: string;
-        environments?: unknown[];
-      };
-      console.log(
-        `C2D cluster ${c.hash} (${c.type}): ${
-          c.environments?.length ?? 0
-        } environment(s)`,
-      );
-    }
-  }
-
+  // Render only for humans: in JSON mode the data is returned and emitted by the
+  // action's out.result, so evaluating the renderer here would be wasted work (and
+  // a field-shape surprise must never fail a JSON command).
+  if (!out.isJson())
+    out.info(renderNodeStatus(status, { detailed, address, standing }));
   return status;
 }
 
@@ -527,14 +505,14 @@ export async function setMaintenance(
   const { maintenance } = await callNode("setMaintenance", () =>
     ProviderInstance.setMaintenance(nodeUrl, signer, enabled),
   );
-  console.log(
+  out.info(
     `Maintenance mode is now ${maintenance ? "ENABLED" : "disabled"}.`,
   );
   if (maintenance) {
-    console.log(
+    out.info(
       'New compute/service requests are rejected; running jobs continue. Run "getNodeStatus --detailed" to see when the node is drained.',
     );
-    console.log(
+    out.info(
       "Note: a MAINTENANCE_MODE env var on the node overrides this at its next boot.",
     );
   }
@@ -585,11 +563,11 @@ export async function getNodeConfig(
       }
       throw e;
     }
-    console.log(chalk.green(`Config saved to ${opts.file}`));
+    out.info(chalk.green(`Config saved to ${opts.file}`));
   } else {
-    console.log(pretty);
+    if (!out.isJson()) out.info(renderNodeConfig(config));
   }
-  return config;
+  return maskConfigSecrets(config);
 }
 
 export async function setNodeConfig(
@@ -647,7 +625,7 @@ export async function setNodeConfig(
   // 2. The node's own masked fields must never be echoed back.
   if ("over" in patch) {
     delete patch.over;
-    console.log(
+    out.info(
       chalk.yellow(
         'Ignoring "over" (a getNodeConfig artifact, not a config key).',
       ),
@@ -657,7 +635,7 @@ export async function setNodeConfig(
     const allow = allowKeys === true || allowKeys === "true";
     if (!allow) {
       delete patch.keys;
-      console.log(
+      out.info(
         chalk.yellow(
           'Ignoring "keys" (a config saved by getNodeConfig contains a masked private key). Pass --allowKeys true to send it.',
         ),
@@ -711,8 +689,8 @@ export async function setNodeConfig(
   const merged = await callNode("setNodeConfig", () =>
     ProviderInstance.setNodeConfig(nodeUrl, signer, patch),
   );
-  console.log(chalk.green("Config updated and reloaded."));
-  console.log(`Keys sent: ${Object.keys(patch).join(", ")}`);
+  out.info(chalk.green("Config updated and reloaded."));
+  out.info(`Keys sent: ${Object.keys(patch).join(", ")}`);
   return merged;
 }
 
@@ -734,7 +712,7 @@ export async function stopNode(
 
   try {
     await ProviderInstance.stopNode(nodeUrl, signer);
-    console.log(
+    out.info(
       chalk.green(
         "Node acknowledged the stop request; it exits in about 2 seconds.",
       ),
@@ -749,7 +727,7 @@ export async function stopNode(
     if (hasHttpStatus || reason.includes("not an admin")) {
       throw new Error(`stopNode failed: ${reason}`, { cause: e });
     }
-    console.log(
+    out.info(
       chalk.yellow(
         `No clean reply (${reason}). Over P2P this usually means the node already stopped; check with getNodeStatus.`,
       ),
@@ -779,8 +757,7 @@ export async function adminStopJob(
   const reply = await callNode("adminStopJob", () =>
     ProviderInstance.adminStopJob(nodeUrl, signer, job),
   );
-  console.log(chalk.green("Job stop requested."));
-  console.log(JSON.stringify(reply, null, 2));
+  out.info(chalk.green("Job stop requested."));
   return reply;
 }
 
@@ -801,7 +778,9 @@ export async function reindexTx(
   const res = await callNode("reindexTx", () =>
     ProviderInstance.reindexTx(nodeUrl, signer, id, tx),
   );
-  console.log(chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`));
+  out.info(
+    chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`),
+  );
   return res;
 }
 
@@ -836,7 +815,9 @@ export async function reindexChain(
   const res = await callNode("reindexChain", () =>
     ProviderInstance.reindexChain(nodeUrl, signer, id, blockNum),
   );
-  console.log(chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`));
+  out.info(
+    chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`),
+  );
   return res;
 }
 
@@ -880,7 +861,7 @@ export async function indexer(
       id,
     ),
   );
-  console.log(
+  out.info(
     chalk.green(
       `Indexer ${act} requested for ${
         id !== undefined ? "chain " + id : "all chains"
@@ -957,6 +938,6 @@ export async function collectFees(
   const res = await callNode("collectFees", () =>
     ProviderInstance.collectFees(nodeUrl, signer, params),
   );
-  console.log(chalk.green(`Fees collected. Transaction: ${res.tx}`));
+  out.info(chalk.green(`Fees collected. Transaction: ${res.tx}`));
   return res;
 }

@@ -2,6 +2,9 @@ import fs from "fs";
 import path from "path";
 import util from "util";
 import { pipeline } from "stream/promises";
+import { out } from "./output.js";
+import { renderComputeEnvironments } from "./renderers/compute.js";
+import { renderDDO, renderComputeJobs } from "./renderers/asset.js";
 import {
   createAssetUtil,
   handleComputeOrder,
@@ -13,8 +16,6 @@ import {
   resolveComputeInputs,
   isOrderable,
   computeJobChainIds,
-  summarizeComputeEnvFees,
-  summarizeServiceOnDemand,
   prefundedLockUnits,
   resolveSubsidyProviderAddresses,
   parseAuthTokenOptions,
@@ -208,6 +209,8 @@ export class Commands {
     }
     this.oceanNodeUrl = process.env.NODE_URL;
     this.indexingParams = getIndexingWaitSettings();
+    // A startup diagnostic, not a command result: keep it on stderr (console.error
+    // is not rebound by the JSON safety net, so stdout stays clean in both modes).
     console.error("Using Ocean Node URL :", this.oceanNodeUrl);
     this.config.nodeUri = this.oceanNodeUrl;
   }
@@ -485,12 +488,16 @@ export class Commands {
       this.indexingParams.maxRetries,
     );
     if (!resolvedDDO) {
-      console.error(
+      out.fail(
+        "NOT_FOUND",
         "Error fetching Asset with DID: " +
           args[1] +
           ".  Does this asset exists?",
       );
-    } else console.log(util.inspect(resolvedDDO, false, null, true));
+      return;
+    }
+    out.result(resolvedDDO, renderDDO);
+    return resolvedDDO;
   }
 
   private async initializeProvider(
@@ -1952,7 +1959,12 @@ export class Commands {
       this.oceanNodeUrl,
       this.signer,
     );
-    console.log(jobStatus);
+    const jobs = (Array.isArray(jobStatus) ? jobStatus : [jobStatus]).filter(
+      Boolean,
+    ) as ComputeJob[];
+    out.info(`Stop requested for job ${jobId}.`);
+    out.result(jobs, renderComputeJobs);
+    return jobs;
   }
 
   public async getComputeEnvironments(nodeUrlOverride?: string) {
@@ -1960,25 +1972,20 @@ export class Commands {
     const computeEnvs = await ProviderInstance.getComputeEnvironments(nodeUrl);
 
     if (!computeEnvs || computeEnvs.length < 1) {
-      console.error(
+      out.fail(
+        "NODE_ERROR",
         "Error fetching compute environments. No compute environments available.",
       );
       return;
     }
 
-    // Readable per-env summary of where each env accepts payment (fee chains + tokens),
-    // so a user can pick `--chainId` / `--paymentToken` for startCompute without reading
-    // the raw JSON below.
-    console.log(chalk.yellow("--- Payment options per environment ---"));
-    for (const env of computeEnvs) {
-      console.log(summarizeComputeEnvFees(env));
-      // Service-on-Demand host-port discovery (nodeHost / range / used / max),
-      // printed only for envs whose daemon advertises it.
-      const sod = summarizeServiceOnDemand(env);
-      if (sod) console.log(sod);
-    }
-
-    console.log("Existing compute environments: ", JSON.stringify(computeEnvs));
+    // Human mode renders a scannable per-env block (fees, resources+price, and the
+    // Service-on-Demand host-port summary); JSON mode returns the full env objects
+    // (including `serviceOnDemand`) via the envelope.
+    out.result(computeEnvs, (envs) =>
+      renderComputeEnvironments(envs, nodeUrl),
+    );
+    return computeEnvs;
   }
 
   /**
@@ -3678,8 +3685,12 @@ export class Commands {
       this.signer,
       jobId,
       null,
-    )) as ComputeJob;
-    console.log(util.inspect(jobStatus, false, null, true));
+    )) as ComputeJob | ComputeJob[];
+    const jobs = (
+      Array.isArray(jobStatus) ? jobStatus : [jobStatus]
+    ).filter(Boolean) as ComputeJob[];
+    out.result(jobs, renderComputeJobs);
+    return jobs;
   }
 
   public async downloadJobResults(args: string[]) {

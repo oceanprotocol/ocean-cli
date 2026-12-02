@@ -1,4 +1,10 @@
-import { Command } from "commander";
+import { Command, Option } from "commander";
+import {
+  out,
+  detectOutputFormat,
+  errMsg,
+  type OutputFormat,
+} from "./output.js";
 import { Commands } from "./commands.js";
 import * as admin from "./adminCommands.js";
 import fs from "fs";
@@ -769,6 +775,8 @@ export async function createCLI() {
   // without credentials). Detect it from argv and skip both env validation and
   // the P2P bootstrap in that case; every real command still validates below.
   const argv = process.argv.slice(2);
+  // Honour --output-format for the pre-parse startup lines below, before commander runs.
+  out.begin(detectOutputFormat(argv), argv[0] ?? "");
   const isHelpOrVersion =
     argv.includes("--help") ||
     argv.includes("-h") ||
@@ -818,7 +826,8 @@ export async function createCLI() {
   if (!skipStartupConfig) {
     const pathProblem = configPathProblem();
     if (pathProblem) {
-      console.error(chalk.red(pathProblem));
+      out.fail("INVALID_ARGUMENT", pathProblem);
+      out.end();
       process.exit(1);
     }
     if (
@@ -827,27 +836,30 @@ export async function createCLI() {
       !process.env.MNEMONIC &&
       !process.env.PRIVATE_KEY
     ) {
-      console.error(
-        chalk.red("Have you forgot to set MNEMONIC or PRIVATE_KEY?"),
+      out.fail(
+        "INVALID_ARGUMENT",
+        "Have you forgot to set MNEMONIC or PRIVATE_KEY?",
       );
+      out.end();
       process.exit(1);
     }
     const fileHasChains =
       Object.keys(readConfigFile().rpc ?? {}).length > 0;
     if (!process.env.RPC && !fileHasChains) {
       if (isBootstrap || isBareLoopStart) {
-        console.log(
+        out.info(
           chalk.yellow(
             "No RPC configured yet. Add one with `addChain <chainId> <rpcUrl>` (it is saved to the config file).",
           ),
         );
       } else {
-        console.error(chalk.red("Have you forgot to set env RPC?"));
-        console.error(
+        out.fail("INVALID_ARGUMENT", "Have you forgot to set env RPC?");
+        out.info(
           chalk.yellow(
             "Set RPC, or save one to the config file with: addChain <chainId> <rpcUrl>",
           ),
         );
+        out.end();
         process.exit(1);
       }
     }
@@ -858,7 +870,8 @@ export async function createCLI() {
       try {
         parseRpcEnv(process.env.RPC);
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        out.fail("INVALID_ARGUMENT", errMsg(e), e);
+        out.end();
         process.exit(1);
       }
     }
@@ -881,13 +894,13 @@ export async function createCLI() {
       isP2pUri(getCurrentNodeUrl())
     ) {
       const src = (v: string) => (wasHydrated(v) ? "config file" : "environment");
-      console.error(
-        chalk.red(
-          `The node (${getCurrentNodeUrl()}, from ${src("NODE_URL")}) is a P2P URI but P2P is disabled ` +
-            `(DISABLE_P2P=true, from ${src("DISABLE_P2P")}) — no command could reach it. ` +
-            `Change one of them (e.g. 'unsetConfig nodeUrl' or 'setNode <http-url>').`,
-        ),
+      out.fail(
+        "INVALID_ARGUMENT",
+        `The node (${getCurrentNodeUrl()}, from ${src("NODE_URL")}) is a P2P URI but P2P is disabled ` +
+          `(DISABLE_P2P=true, from ${src("DISABLE_P2P")}) — no command could reach it. ` +
+          `Change one of them (e.g. 'unsetConfig nodeUrl' or 'setNode <http-url>').`,
       );
+      out.end();
       process.exit(1);
     }
 
@@ -910,21 +923,19 @@ export async function createCLI() {
       // it is wasted work and, under DISABLE_P2P + a P2P node, a misleading error.
       const status = await validateNode(getCurrentNodeUrl());
       if (status) {
-        console.log(
+        out.info(
           chalk.green(
             `Using node ${getCurrentNodeUrl()} (version ${status.version})` +
               (wasHydrated("NODE_URL") ? " [from config file]" : ""),
           ),
         );
       } else {
-        console.error(
-          chalk.red(
-            `Node ${getCurrentNodeUrl()} is not reachable. Commands may fail.`,
-          ),
+        out.warn(
+          `Node ${getCurrentNodeUrl()} is not reachable. Commands may fail.`,
         );
       }
     } else if (!hasNode()) {
-      console.log(
+      out.info(
         chalk.yellow(
           "No Ocean Node configured. Run `setNode <nodeUrl>` to choose one — " +
             `only ${[...NODE_FREE_COMMANDS].join(", ")} are available until then.`,
@@ -949,6 +960,10 @@ export async function createCLI() {
   // reports it in red and keeps the REPL alive; in one-shot mode main() reports it and
   // exits 1, so scripts see a non-zero status.
   program.hook("preAction", (_thisCommand, actionCommand) => {
+    out.begin(
+      actionCommand.opts().outputFormat as OutputFormat,
+      actionCommand.name(),
+    );
     // actionCommand.name() is the canonical name, so aliases resolve for free.
     if (!hasNode() && !NODE_FREE_COMMANDS.has(actionCommand.name())) {
       throw new Error(
@@ -964,7 +979,8 @@ export async function createCLI() {
     .alias("h")
     .description("Display help for all commands")
     .action(() => {
-      console.log(formatGroupedHelp(program));
+      // Human-only text; straight to stdout so the JSON safety net never diverts it.
+      process.stdout.write(formatGroupedHelp(program) + "\n");
     });
 
   // setNode command. The switch itself never touches the RPC/signer: choosing a node is
@@ -1654,7 +1670,8 @@ export async function createCLI() {
       await getActiveChainId().catch(() => undefined);
       const chains = listChains();
       if (chains.length === 0) {
-        console.log(chalk.yellow("No RPC chains configured."));
+        out.info(chalk.yellow("No RPC chains configured."));
+        out.result({ chains: [], defaultChainId: null, nodeChainsWithoutRpc: [] });
         return;
       }
       // Best-effort: cross-reference the node's served chains, if a node is set.
@@ -1665,30 +1682,39 @@ export async function createCLI() {
         if (status) nodeChains = nodeChainIds(status).map((c) => Number(c));
       }
       const def = resolveDefaultChain(nodeChains);
-      console.log(chalk.bold("Configured RPC chains:"));
+      out.info(chalk.bold("Configured RPC chains:"));
       for (const { chainId, urls } of chains) {
         const marks: string[] = [];
         if (chainId === def) marks.push(chalk.green("default"));
         if (nodeChains.includes(chainId)) marks.push("served by node");
         const suffix = marks.length ? `  [${marks.join(", ")}]` : "";
-        console.log(`  ${chainId}${suffix}`);
-        for (const u of urls) console.log(`      ${u}`);
+        out.info(`  ${chainId}${suffix}`);
+        for (const u of urls) out.info(`      ${u}`);
       }
       const nodeMissing = nodeChains.filter((c) => !hasChain(c));
       if (nodeMissing.length) {
-        console.log(
+        out.info(
           chalk.yellow(
             `Node serves chain(s) with no configured RPC: ${nodeMissing.join(", ")}.`,
           ),
         );
       }
       if (def === undefined) {
-        console.log(
+        out.info(
           chalk.yellow(
             "No default chain set — chain-explicit commands need --chainId. Set one with 'setChain <chainId>'.",
           ),
         );
       }
+      out.result({
+        chains: chains.map(({ chainId, urls }) => ({
+          chainId,
+          urls,
+          isDefault: chainId === def,
+        })),
+        defaultChainId: def ?? null,
+        nodeChainsWithoutRpc: nodeMissing,
+      });
     });
 
   program
@@ -1709,9 +1735,10 @@ export async function createCLI() {
       }
       try {
         setDefaultChainId(id);
-        console.log(chalk.green(`Default chain is now ${id}.`));
+        out.info(chalk.green(`Default chain is now ${id}.`));
+        out.result({ defaultChainId: id, configured: listChains().map((c) => c.chainId) });
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        out.fail("INVALID_ARGUMENT", errMsg(e), e);
       }
     });
 
@@ -1724,14 +1751,18 @@ export async function createCLI() {
       await getActiveChainId().catch(() => undefined);
       const def = getDefaultChainId();
       if (def !== undefined) {
-        console.log(`Default chain: ${def}`);
+        out.info(`Default chain: ${def}`);
       } else {
-        console.log(
+        out.info(
           chalk.yellow(
             `No default chain set. Configured chains: ${configuredChainList()}. Set one with 'setChain <chainId>'.`,
           ),
         );
       }
+      out.result({
+        defaultChainId: def ?? null,
+        configured: listChains().map((c) => c.chainId),
+      });
     });
 
   // ----- Configuration file commands (getConfig / setConfig / unsetConfig) -----
@@ -4289,7 +4320,7 @@ export async function createCLI() {
     )
     .action(async (output, last, from, to, maxLogs, options) => {
       const { signer } = await initializeSigner();
-      await admin.downloadNodeLogs(getCurrentNodeUrl(), signer, {
+      out.result(await admin.downloadNodeLogs(getCurrentNodeUrl(), signer, {
         output: options.output || output,
         last: options.last || last,
         from: options.from || from,
@@ -4299,7 +4330,7 @@ export async function createCLI() {
         level: options.level,
         page: options.page,
         all: options.all,
-      });
+      }));
     });
 
   program
@@ -4309,9 +4340,9 @@ export async function createCLI() {
     .option("-i, --id <logId>", "Log id")
     .action(async (logId, options) => {
       const { signer } = await initializeSigner();
-      await admin.getNodeLog(getCurrentNodeUrl(), signer, {
+      out.result(await admin.getNodeLog(getCurrentNodeUrl(), signer, {
         id: options.id || logId,
-      });
+      }));
     });
 
   program
@@ -4321,9 +4352,9 @@ export async function createCLI() {
     .option("-d, --detailed", "Include detailed status (drain, C2D clusters)")
     .action(async (options) => {
       const { signer } = await initializeSigner();
-      await admin.getNodeStatus(getCurrentNodeUrl(), signer, {
+      out.result(await admin.getNodeStatus(getCurrentNodeUrl(), signer, {
         detailed: options.detailed,
-      });
+      }));
     });
 
   program
@@ -4334,9 +4365,9 @@ export async function createCLI() {
     .option("-e, --enabled <true|false>", "Maintenance state")
     .action(async (state, options) => {
       const { signer } = await initializeSigner();
-      await admin.setMaintenance(getCurrentNodeUrl(), signer, {
+      out.result(await admin.setMaintenance(getCurrentNodeUrl(), signer, {
         state: options.enabled || state,
-      });
+      }));
     });
 
   program
@@ -4347,9 +4378,9 @@ export async function createCLI() {
     .option("-f, --file <path>", "Write the config to this file")
     .action(async (file, options) => {
       const { signer } = await initializeSigner();
-      await admin.getNodeConfig(getCurrentNodeUrl(), signer, {
+      out.result(await admin.getNodeConfig(getCurrentNodeUrl(), signer, {
         file: options.file || file,
-      });
+      }));
     });
 
   program
@@ -4376,12 +4407,12 @@ export async function createCLI() {
     )
     .action(async (file, options) => {
       const { signer } = await initializeSigner();
-      await admin.setNodeConfig(getCurrentNodeUrl(), signer, {
+      out.result(await admin.setNodeConfig(getCurrentNodeUrl(), signer, {
         file: options.file || file,
         set: options.set,
         allowKeys: options.allowKeys,
         accept: options.accept,
-      });
+      }));
     });
 
   program
@@ -4394,9 +4425,9 @@ export async function createCLI() {
     )
     .action(async (options) => {
       const { signer } = await initializeSigner();
-      await admin.stopNode(getCurrentNodeUrl(), signer, {
+      out.result(await admin.stopNode(getCurrentNodeUrl(), signer, {
         accept: options.accept,
-      });
+      }));
     });
 
   program
@@ -4411,10 +4442,10 @@ export async function createCLI() {
     )
     .action(async (jobId, options) => {
       const { signer } = await initializeSigner();
-      await admin.adminStopJob(getCurrentNodeUrl(), signer, {
+      out.result(await admin.adminStopJob(getCurrentNodeUrl(), signer, {
         job: options.job || jobId,
         accept: options.accept,
-      });
+      }));
     });
 
   program
@@ -4426,10 +4457,10 @@ export async function createCLI() {
     .option("-t, --tx <txId>", "Transaction hash (0x + 64 hex)")
     .action(async (chainId, txId, options) => {
       const { signer } = await initializeSigner();
-      await admin.reindexTx(getCurrentNodeUrl(), signer, {
+      out.result(await admin.reindexTx(getCurrentNodeUrl(), signer, {
         chainId: options.chainId || chainId,
         tx: options.tx || txId,
-      });
+      }));
     });
 
   program
@@ -4446,11 +4477,11 @@ export async function createCLI() {
     )
     .action(async (chainId, block, options) => {
       const { signer } = await initializeSigner();
-      await admin.reindexChain(getCurrentNodeUrl(), signer, {
+      out.result(await admin.reindexChain(getCurrentNodeUrl(), signer, {
         chainId: options.chainId || chainId,
         block: options.block || block,
         accept: options.accept,
-      });
+      }));
     });
 
   program
@@ -4467,14 +4498,14 @@ export async function createCLI() {
     )
     .action(async (action, chainId, options) => {
       const { signer } = await initializeSigner();
-      await admin.indexer(getCurrentNodeUrl(), signer, {
+      out.result(await admin.indexer(getCurrentNodeUrl(), signer, {
         action: options.action || action,
         // Nullish so an explicitly-supplied empty chainId is preserved and
         // validated (rejected) rather than silently meaning "all chains"; an
         // omitted option still falls back to the positional (undefined = all).
         chainId: options.chainId ?? chainId,
         accept: options.accept,
-      });
+      }));
     });
 
   program
@@ -4495,7 +4526,7 @@ export async function createCLI() {
     )
     .action(async (chainId, token, destination, amount, options) => {
       const { signer } = await initializeSigner();
-      await admin.collectFees(getCurrentNodeUrl(), signer, {
+      out.result(await admin.collectFees(getCurrentNodeUrl(), signer, {
         chainId: options.chainId || chainId,
         token: options.token || token,
         to: options.to || destination,
@@ -4504,7 +4535,7 @@ export async function createCLI() {
         // balance; an omitted option still falls back to the positional.
         amount: options.amount ?? amount,
         accept: options.accept,
-      });
+      }));
     });
 
   program
@@ -4649,6 +4680,19 @@ export async function createCLI() {
         : await runResourceWizard(chainId);
       await commands.searchComputeResources(params);
     });
+
+  // Register --output-format on every subcommand (not on the root), so it shows in each
+  // command's --help and may appear after the command name. commander camel-cases it to
+  // `outputFormat`; read it as `actionCommand.opts().outputFormat` (see the preAction hook).
+  for (const cmd of program.commands) {
+    cmd.addOption(
+      new Option("--output-format <format>", "How this command prints its result")
+        .choices(["human", "json"])
+        .default(
+          process.env.OCEAN_CLI_OUTPUT_FORMAT === "json" ? "json" : "human",
+        ),
+    );
+  }
 
   // Every registered command must belong to exactly one help group (see HELP_GROUPS).
   assertHelpGroupsCoverAll(program);

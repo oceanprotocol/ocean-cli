@@ -7,6 +7,12 @@ import { createInterface } from "readline/promises";
 import { createCLI, formatGroupedHelp } from "./cli.js";
 import { stopP2P } from "./nodeConnection.js";
 import { destroyProviders } from "./rpcRegistry.js";
+import {
+  out,
+  errMsg,
+  detectOutputFormat,
+  type ErrorCode,
+} from "./output.js";
 
 let program: Command;
 const supportedCommands: string[] = [];
@@ -15,6 +21,17 @@ const supportedCommands: string[] = [];
 // (e.g. listFavouriteNodes / listFavoriteNodes). Aliases stay valid to type
 // and run because `supportedCommands` (above) still includes them.
 const completionCommands: string[] = [];
+
+/** Map a thrown error to a best-effort ErrorCode for the JSON envelope. */
+function codeForError(error: unknown): ErrorCode {
+  const msg = errMsg(error);
+  if (msg.startsWith("No Ocean Node set")) return "NO_NODE";
+  if (error instanceof CommanderError) return "INVALID_ARGUMENT";
+  if (typeof (error as { httpStatus?: unknown })?.httpStatus === "number")
+    return "NODE_ERROR";
+  if (/not an admin/i.test(msg)) return "NOT_OWNER";
+  return "UNKNOWN";
+}
 
 /**
  * Prepare commander for REPL use: make it throw instead of calling process.exit
@@ -92,29 +109,40 @@ function stripNpmPrefix(tokens: string[]): string[] {
 async function runTokens(tokens: string[]): Promise<void> {
   if (tokens.length === 0) return;
 
+  const commandName = tokens[0];
+  // Give every REPL command its own output scope. The preAction hook calls
+  // out.begin() again for commands that reach an action (idempotent); this also
+  // covers the paths that never reach it (unknown command, parse error).
+  out.begin(detectOutputFormat(tokens), commandName);
+
   // Let commander handle option-style tokens (e.g. --help, --version); only
   // reject unknown command names.
-  const commandName = tokens[0];
   if (
     !commandName.startsWith("-") &&
     !supportedCommands.includes(commandName)
   ) {
-    console.log(
-      chalk.red(
-        `Invalid option: ${commandName}. Type 'help' to see the available commands.`,
-      ),
+    out.fail(
+      "INVALID_ARGUMENT",
+      `Invalid option: ${commandName}. Type 'help' to see the available commands.`,
     );
+    out.end();
     return;
   }
 
   try {
     await program.parseAsync(tokens, { from: "user" });
   } catch (error) {
-    // CommanderError (missing/excess args, unknown option, help, version) is
-    // already reported by commander itself — don't double-print it.
-    if (!(error instanceof CommanderError)) {
-      console.error(chalk.red(`Command error: ${error?.message ?? error}`));
+    if (error instanceof CommanderError) {
+      // commander already printed it (human/stderr). In JSON mode, record it so
+      // the envelope is ok:false — but don't re-print it.
+      if (out.isJson()) out.fail(codeForError(error), errMsg(error), error);
+    } else {
+      out.fail(codeForError(error), `Command error: ${errMsg(error)}`, error);
     }
+  } finally {
+    // Emit the JSON envelope (if any) and reset the scope for the next command.
+    // The REPL keeps running regardless, so process.exitCode is left untouched.
+    out.end();
   }
 }
 
@@ -308,17 +336,36 @@ async function main(): Promise<void> {
       process.argv.includes("-h") ||
       isBareHelp
     ) {
-      console.log(formatGroupedHelp(program));
+      // Help is human-only text in both formats. Write straight to stdout so it is
+      // unaffected by the JSON safety net (which rebinds console.log to stderr).
+      process.stdout.write(formatGroupedHelp(program) + "\n");
       return;
     }
     if (process.argv.includes("--version") || process.argv.includes("-V")) {
-      console.log(program.version());
+      if (detectOutputFormat(process.argv.slice(2)) === "json") {
+        out.begin("json", "version");
+        out.result({ version: program.version() });
+        out.end();
+      } else {
+        console.log(program.version());
+      }
       return;
     }
 
     if (process.env.AVOID_LOOP_RUN === "true") {
-      // one shot
-      await program.parseAsync(process.argv);
+      // One shot. In JSON mode make commander throw (exitOverride) instead of
+      // calling process.exit() itself on a bad option, so the error reaches the
+      // catch below and the envelope is still emitted.
+      if (detectOutputFormat(process.argv.slice(2)) === "json") {
+        configureForLoop(program);
+      }
+      try {
+        await program.parseAsync(process.argv);
+      } catch (error) {
+        out.fail(codeForError(error), `Program Error: ${errMsg(error)}`, error);
+      }
+      // A failed command exits non-zero in one-shot mode, both formats (D3).
+      if (!out.end()) process.exitCode = 1;
       return;
     }
 
@@ -339,7 +386,8 @@ async function main(): Promise<void> {
     // Then loop on stdin until the user exits or input is exhausted.
     await runLoop();
   } catch (error) {
-    console.error(chalk.red(`Program Error: ${error.message}`));
+    out.fail(codeForError(error), `Program Error: ${errMsg(error)}`, error);
+    out.end();
     // Flush before exiting: process.exit() discards whatever a piped stdout/stderr
     // still has buffered, which could swallow the message just written. Exiting
     // here (rather than falling through to the finally) keeps failures immediate —

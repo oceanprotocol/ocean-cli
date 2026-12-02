@@ -60,6 +60,7 @@ export interface ServiceSpec {
   metadata?: ServiceMetadata;
   chainId?: number;
   subsidyProviders?: string[];
+  outputBucketId?: string;
   accept?: boolean;
   wait?: boolean;
   timeout?: number;
@@ -104,6 +105,7 @@ export interface ServiceFileInputs {
   wait?: boolean;
   timeout?: number;
   subsidyProviders?: string[];
+  outputBucketId?: string;
   chainId?: number;
 }
 
@@ -235,6 +237,9 @@ const KEY_ALIASES: Record<string, string> = {
   "user-data-file": "userDataFile",
   "additional-docker-files": "additionalDockerFiles",
   "subsidy-providers": "subsidyProviders",
+  bucket: "outputBucketId",
+  "output-bucket": "outputBucketId",
+  bucketId: "outputBucketId",
 };
 
 function unknownKeyMessage(key: string, allowed: string[]): string {
@@ -554,6 +559,7 @@ const SERVICE_KEYS = [
   "metadata",
   "chainId",
   "subsidyProviders",
+  "outputBucketId",
   "accept",
   "wait",
   "timeout",
@@ -788,7 +794,7 @@ function normalizeServicePorts(
 
 export function validateServiceSpec(
   raw: Record<string, unknown>,
-  opts: { baseDir: string },
+  opts: { baseDir: string; partial?: boolean },
 ): { value?: ServiceSpec; errors: SpecError[] } {
   const f = new Fields(raw);
 
@@ -797,9 +803,10 @@ export function validateServiceSpec(
     f.err(key, unknownKeyMessage(key, SERVICE_KEYS));
   }
 
-  const env = f.string("env", true);
-  const duration = f.integer("duration", true);
-  const paymentToken = f.address("paymentToken", true);
+  const required = !opts.partial;
+  const env = f.string("env", required);
+  const duration = f.integer("duration", required);
+  const paymentToken = f.address("paymentToken", required);
 
   const template = f.string("template");
   const image = f.string("image");
@@ -807,7 +814,7 @@ export function validateServiceSpec(
   const hasImage = f.get("image") !== undefined;
   if (hasTemplate && hasImage) {
     f.err("template", 'provide either "template" or "image", not both');
-  } else if (!hasTemplate && !hasImage) {
+  } else if (!hasTemplate && !hasImage && required) {
     f.err("template", 'one of "template" or "image" is required');
   }
 
@@ -881,6 +888,7 @@ export function validateServiceSpec(
     metadata: f.metadata("metadata"),
     chainId: f.integer("chainId"),
     subsidyProviders: f.subsidyProviders("subsidyProviders"),
+    outputBucketId: f.string("outputBucketId"),
     accept: f.boolean("accept"),
     wait: f.boolean("wait"),
     timeout: f.integer("timeout"),
@@ -951,6 +959,7 @@ export function serviceSpecToInputs(spec: ServiceSpec): ServiceFileInputs {
     wait: spec.wait,
     timeout: spec.timeout,
     subsidyProviders: spec.subsidyProviders,
+    outputBucketId: spec.outputBucketId,
     chainId: spec.chainId,
   };
 }
@@ -973,5 +982,46 @@ export function loadServiceSpec(filePath: string): ServiceFileInputs {
   const { raw, absPath, baseDir } = readJsonSpecFile(filePath);
   const { value, errors } = validateServiceSpec(raw, { baseDir });
   if (!value) throw new Error(formatSpecErrors(absPath, errors));
+  return serviceSpecToInputs(value);
+}
+
+/**
+ * startTemplate's optional [params] argument: an inline JSON object (starts with "{") or
+ * a path to a JSON file. Same keys as a startService file, none of them required.
+ * Absent env / duration / paymentToken come back falsy ("" / 0 / "").
+ */
+export function loadServiceOverrides(arg: string): ServiceFileInputs {
+  const trimmed = arg.trim();
+  let raw: Record<string, unknown>;
+  let label: string;
+  let baseDir: string;
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      // Do not echo the text: it may contain secrets.
+      throw new Error(
+        "The inline parameters are not valid JSON. Pass a JSON object such as " +
+          "'{\"duration\":7200}' or the path of a JSON file.",
+      );
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error("The inline parameters must be a JSON object.");
+    }
+    raw = parsed;
+    label = "(inline parameters)";
+    baseDir = process.cwd();
+  } else {
+    const file = readJsonSpecFile(arg);
+    raw = file.raw;
+    label = file.absPath;
+    baseDir = file.baseDir;
+  }
+  const { value, errors } = validateServiceSpec(raw, {
+    baseDir,
+    partial: true,
+  });
+  if (!value) throw new Error(formatSpecErrors(label, errors));
   return serviceSpecToInputs(value);
 }

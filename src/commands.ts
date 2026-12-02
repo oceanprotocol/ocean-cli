@@ -57,6 +57,7 @@ import {
   SubsidyPeriod,
   OPFSubsidyProvider,
   OneTimeSubsidyProvider,
+  ComputeEnvironment,
   ComputeResourceRequest,
   ComputeSearchDimensionResult,
   ServiceJob,
@@ -115,6 +116,21 @@ import {
   validateNode,
   nodeSubsidyInfo,
 } from "./nodeConnection.js";
+import {
+  EnvAccess,
+  TemplateInfo,
+  TemplateFilter,
+  USER_DATA_PLACEHOLDER,
+  buildServiceSpec,
+  envAccessNeeds,
+  findUnfilledPlaceholders,
+  resolveTemplateStart,
+  selectTemplates,
+  templateDetailLines,
+  templatePlanLines,
+  templateSummaryLines,
+} from "./templateHelpers.js";
+import { formatSpecErrors, validateServiceSpec } from "./jobSpec.js";
 import { escrowContractFor } from "./escrowHelpers.js";
 import {
   serviceMetadataError,
@@ -2228,68 +2244,171 @@ export class Commands {
     return true;
   }
 
-  public async getServiceTemplates(nodeUrlOverride?: string): Promise<void> {
-    const nodeUrl = nodeUrlOverride || this.oceanNodeUrl;
+  // Templates + environments of a node. Listing commands tolerate an environments failure
+  // (they then show "none"); start/save must not, so they pass tolerateEnvFailure = false.
+  private async fetchTemplateContext(
+    nodeUrl: string,
+    tolerateEnvFailure: boolean,
+  ): Promise<{ templates: TemplateInfo[]; envs: ComputeEnvironment[] }> {
+    const templates = ((await ProviderInstance.getServiceTemplates(nodeUrl)) ??
+      []) as TemplateInfo[];
+    let envs: ComputeEnvironment[] = [];
     try {
-      const templates = await ProviderInstance.getServiceTemplates(nodeUrl);
-      if (!templates || templates.length < 1) {
-        console.log(
-          chalk.yellow("Node has no Service-on-Demand templates configured."),
-        );
-        return;
-      }
+      envs = (await ProviderInstance.getComputeEnvironments(nodeUrl)) ?? [];
+    } catch (e) {
+      if (!tolerateEnvFailure) throw e;
+    }
+    return { templates, envs };
+  }
 
-      let envs = [];
-      try {
-        envs = await ProviderInstance.getComputeEnvironments(nodeUrl);
-      } catch {
-        envs = [];
-      }
-
-      for (const t of templates) {
-        const imageSpec = t.tag
-          ? `${t.image}:${t.tag}`
-          : t.checksum
-            ? `${t.image}@${t.checksum}`
-            : t.dockerfile
-              ? `${t.image} (dockerfile)`
-              : t.image;
-        console.log(`\n${chalk.bold(t.id)}${t.name ? ` — ${t.name}` : ""}`);
-        if (t.description) console.log(`  ${t.description}`);
-        console.log(`  image: ${imageSpec}`);
-        console.log(`  exposedPorts: ${JSON.stringify(t.exposedPorts ?? [])}`);
-        if (t.userConfigurableEnvVars?.length) {
-          console.log("  userConfigurableEnvVars:");
-          for (const v of t.userConfigurableEnvVars) {
-            console.log(
-              `    - ${v.key}${v.sensitive ? " (sensitive)" : ""}${
-                v.validation ? ` [validation: ${v.validation}]` : ""
-              }`,
+  // Which environments this wallet may use. "unknown" = an access-list contract could not
+  // be read (its chain has no configured RPC, or the call failed); the node decides then.
+  private async resolveEnvAccess(
+    envs: ComputeEnvironment[],
+  ): Promise<Record<string, EnvAccess>> {
+    const consumer = await this.signer.getAddress();
+    // One on-chain read per distinct contract, shared by all environments.
+    const cache = new Map<string, Promise<boolean | null>>();
+    const onList = (chainId: number, address: string) => {
+      const key = `${chainId}:${address.toLowerCase()}`;
+      let pending = cache.get(key);
+      if (!pending) {
+        pending = (async () => {
+          if (!hasChain(chainId)) return null;
+          try {
+            const list = new AccessListContract(
+              address,
+              await this.signerFor(chainId),
+              chainId,
             );
+            return Number(await list.balance(consumer)) > 0;
+          } catch {
+            return null;
           }
-        }
-        if (t.recommendedResources?.length) {
-          console.log(
-            `  recommendedResources: ${JSON.stringify(t.recommendedResources)}`,
-          );
-        }
-        const compatible = findServiceEnvironments(envs, t).map((e) => e.id);
-        if (compatible.length) {
-          console.log(`  compatible environments: ${compatible.join(", ")}`);
-        } else {
-          console.log(
-            chalk.red(
-              "  compatible environments: none — insufficient free resources or services disabled",
-            ),
-          );
-        }
+        })();
+        cache.set(key, pending);
       }
+      return pending;
+    };
 
-      // Stable, machine-parseable line (mirrors getComputeEnvironments).
-      console.log("Service templates: " + JSON.stringify(templates));
+    const out: Record<string, EnvAccess> = {};
+    for (const env of envs) {
+      const needs = envAccessNeeds(env, consumer);
+      if (needs.open || needs.addressListed) {
+        out[env.id] = "allowed";
+        continue;
+      }
+      const results = await Promise.all(
+        needs.lists.map((l) => onList(l.chainId, l.address)),
+      );
+      // No contracts at all means an address allow-list we are not on: denied.
+      out[env.id] = results.includes(true)
+        ? "allowed"
+        : results.includes(null)
+          ? "unknown"
+          : "denied";
+    }
+    return out;
+  }
+
+  public async getServiceTemplates(
+    nodeUrlOverride?: string,
+    opts: TemplateFilter & { raw?: boolean } = {},
+  ): Promise<void> {
+    const nodeUrl = nodeUrlOverride || this.oceanNodeUrl;
+    let templates: TemplateInfo[];
+    let envs: ComputeEnvironment[];
+    try {
+      ({ templates, envs } = await this.fetchTemplateContext(nodeUrl, true));
     } catch (error) {
       console.error(chalk.red("Error fetching service templates:"), error);
+      return;
     }
+
+    if (templates.length < 1) {
+      console.log(
+        chalk.yellow("Node has no Service-on-Demand templates configured."),
+      );
+      // Keep the machine-parseable line well-formed for scripts even when empty.
+      if (opts.raw) console.log("Service templates: []");
+      return;
+    }
+
+    // Render the human catalogue. A failure here must not swallow the --raw line below, which
+    // scripts rely on, so the raw record is printed last and regardless.
+    try {
+      const access = await this.resolveEnvAccess(envs);
+      const { shown, hiddenUnlisted } = selectTemplates(templates, opts);
+      for (const t of shown) {
+        // Environments this wallet is not allowed to use are not "compatible".
+        const compatible = findServiceEnvironments(envs, t)
+          .filter((e) => access[e.id] !== "denied")
+          .map((e) => e.id);
+        const [title, ...rest] = templateSummaryLines(t, compatible);
+        console.log(`\n${chalk.bold(title)}`);
+        rest.forEach((line, i) => {
+          // The compatible-environments line is always last; colour it red when none, by
+          // position (not by matching display text, which a template's name could contain).
+          const isLast = i === rest.length - 1;
+          console.log(
+            isLast && compatible.length === 0 ? chalk.red(line) : line,
+          );
+        });
+      }
+      console.log(
+        `\n${shown.length} template(s) shown` +
+          (hiddenUnlisted
+            ? `, ${hiddenUnlisted} unlisted hidden (--all shows them)`
+            : "") +
+          ".",
+      );
+      console.log(
+        "Details: getServiceTemplate <id>   Start: startTemplate <id>   Save: saveTemplate <id>",
+      );
+    } catch (error) {
+      console.error(chalk.red("Error rendering service templates:"), error);
+    }
+
+    // Legacy machine-parseable line, opt-in because real catalogues are very large. Printed last
+    // and even when the rendering above failed.
+    if (opts.raw) {
+      console.log("Service templates: " + JSON.stringify(templates));
+    }
+  }
+
+  public async getServiceTemplate(
+    templateId: string,
+    nodeUrlOverride?: string,
+    full = false,
+  ): Promise<void> {
+    const nodeUrl = nodeUrlOverride || this.oceanNodeUrl;
+    const { templates, envs } = await this.fetchTemplateContext(nodeUrl, true);
+    const t = templates.find((x) => x.id === templateId);
+    if (!t) {
+      throw new Error(
+        `Template "${templateId}" not found on the node. Available templates: ${
+          templates.map((x) => x.id).join(", ") || "none"
+        }.`,
+      );
+    }
+    const access = await this.resolveEnvAccess(envs);
+    const envReasons = envs.map((e) => ({
+      envId: e.id,
+      reason:
+        e.features?.services === false
+          ? "services are disabled"
+          : access[e.id] === "denied"
+            ? "your address is not on this environment's access list"
+            : templateMismatchReason(e, t),
+    }));
+    const [title, ...rest] = templateDetailLines(t, envReasons, full);
+    console.log(`\n${chalk.bold(title)}`);
+    for (const line of rest) console.log(line);
+    const required = (t.userConfigurableEnvVars ?? [])
+      .filter((v) => v.required)
+      .map((v) => ` --set ${v.key}=<value>`)
+      .join("");
+    console.log(`\nStart it: startTemplate ${t.id}${required}`);
   }
 
   public async startService(opts: {
@@ -2314,6 +2433,7 @@ export class Commands {
     wait?: boolean;
     timeout?: number;
     subsidyProviders?: string[];
+    outputBucketId?: string;
   }): Promise<ServiceJob | undefined> {
     try {
       const { chainId } = await this.signer.provider.getNetwork();
@@ -2498,6 +2618,9 @@ export class Commands {
         resources = resolveServiceResources(template, env);
       }
       console.log(`Requested resources: ${JSON.stringify(resources)}`);
+      if (opts.outputBucketId) {
+        console.log(`Output bucket: ${opts.outputBucketId}`);
+      }
 
       // 4. Duration
       if (!Number.isInteger(opts.duration) || opts.duration <= 0) {
@@ -2521,10 +2644,13 @@ export class Commands {
           userDataFromFile = JSON.parse(
             fs.readFileSync(opts.userDataFilePath, "utf8"),
           );
-        } catch (e) {
+        } catch {
+          // Do NOT log the caught error: a JSON parse error quotes the surrounding file
+          // content, which may be a secret (same reason readJsonSpecFile sanitizes it).
           console.error(
-            chalk.red(`Cannot read user-data file at ${opts.userDataFilePath}`),
-            e,
+            chalk.red(
+              `Cannot read user-data file at ${opts.userDataFilePath} (not found or not valid JSON).`,
+            ),
           );
           return;
         }
@@ -2542,6 +2668,18 @@ export class Commands {
       }
       const userDataKeys = describeUserDataKeys(userData);
       if (userDataKeys) console.log(`userData keys: ${userDataKeys}`);
+
+      // saveTemplate writes REPLACE_ME for required variables the user still has to fill in.
+      const unfilled = findUnfilledPlaceholders(userData);
+      if (unfilled.length) {
+        console.error(
+          chalk.red(
+            `Replace the ${USER_DATA_PLACEHOLDER} placeholder for: ${unfilled.join(", ")} ` +
+              "(edit the JSON file, or pass --user-data).",
+          ),
+        );
+        return;
+      }
 
       // 6. Cost + the payer's share of it (read-only; funding happens after the prompt)
       const cost = estimateServiceCost(
@@ -2623,6 +2761,7 @@ export class Commands {
         payment: { chainId: chainIdNum, token: opts.paymentToken },
         // Tri-state consumer-selected subsidy providers (ocean.js #2160 / #2163).
         subsidyProviders: opts.subsidyProviders,
+        outputBucketId: opts.outputBucketId,
         // Owner labels (e.g. the dashboard's appType/appId), stored as-is by the node.
         ...(metadata !== undefined ? { metadata } : {}),
       };
@@ -2673,6 +2812,293 @@ export class Commands {
     } catch (error) {
       console.error(chalk.red("Error starting service:"), error);
     }
+  }
+
+  public async startTemplate(opts: {
+    templateId: string;
+    chainId: number; // payment/escrow chain, already routed with useChain
+    envId?: string;
+    envIsDefault?: boolean;
+    duration?: number;
+    paymentToken?: string;
+    resources?: ComputeResourceRequest[];
+    userData?: Record<string, unknown>;
+    ports?: ServicePortRequest[];
+    cmd?: string[];
+    entrypoint?: string[];
+    outputBucketId?: string;
+    dryRun?: boolean;
+    accept?: boolean;
+    wait?: boolean;
+    timeout?: number;
+    subsidyProviders?: string[];
+    metadata?: ServiceMetadata;
+  }): Promise<ServiceJob | undefined> {
+    const { templates, envs } = await this.fetchTemplateContext(
+      this.oceanNodeUrl,
+      false,
+    );
+    // Throws a plain Error naming what could not be resolved (index.ts prints it, exit 1).
+    const resolved = resolveTemplateStart({
+      templateId: opts.templateId,
+      templates,
+      envs,
+      chainId: opts.chainId,
+      envId: opts.envId,
+      envIsDefault: opts.envIsDefault,
+      paymentToken: opts.paymentToken,
+      duration: opts.duration,
+      resources: opts.resources,
+      userData: opts.userData,
+      envAccess: await this.resolveEnvAccess(envs),
+    });
+    for (const line of templatePlanLines(resolved)) console.log(line);
+
+    if (opts.dryRun) {
+      console.log(
+        chalk.yellow("Dry run: nothing was started and nothing was paid."),
+      );
+      return;
+    }
+
+    return this.startService({
+      envId: resolved.env.id,
+      duration: resolved.duration,
+      paymentToken: resolved.paymentToken,
+      templateId: resolved.template.id,
+      cmd: opts.cmd,
+      entrypoint: opts.entrypoint,
+      ports: opts.ports,
+      resources: JSON.stringify(resolved.resources),
+      userDataInline: Object.keys(resolved.userData).length
+        ? JSON.stringify(resolved.userData)
+        : undefined,
+      outputBucketId: opts.outputBucketId,
+      accept: opts.accept,
+      wait: opts.wait,
+      timeout: opts.timeout,
+      subsidyProviders: opts.subsidyProviders,
+      // Owner labels from the params file; startService merges the template's auto-labels under
+      // these (user keys win), exactly as a direct startService --template would.
+      metadata: opts.metadata,
+    });
+  }
+
+  // Writes a 0600 file atomically: content goes to a fresh temp file (created 0600, so it never
+  // inherits an existing file's looser permissions) which is then published to the destination.
+  // Secret content is never exposed through a world-readable file, and a failed write never
+  // half-replaces the target (the error propagates, so no "saved" message is printed).
+  // When `force` is false the publish is a `link` (atomic create-if-absent: it fails with EEXIST
+  // if the destination already exists), which closes the TOCTOU window the caller's earlier
+  // existence check cannot. When `force` is true it is a `rename` (atomic replace).
+  private writePrivateFile(
+    destPath: string,
+    content: string,
+    force: boolean,
+  ): void {
+    const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.floor(
+      Math.random() * 1e9,
+    )}`;
+    // `created` gates cleanup to the temp file THIS call made. It is set right after the exclusive
+    // open succeeds (not after the write), so a failure PART-WAY THROUGH writing — e.g. ENOSPC —
+    // still removes the partial temp instead of leaking it. A failed exclusive open leaves a
+    // pre-existing file at tmpPath untouched. `created` also tells apart an EEXIST on the temp
+    // create (not created) from one on the destination publish (created), so only the latter
+    // becomes the "destination already exists" message.
+    let created = false;
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(tmpPath, "wx", 0o600);
+      created = true;
+      fs.writeSync(fd, content);
+      fs.closeSync(fd);
+      fd = undefined;
+      if (force) {
+        fs.renameSync(tmpPath, destPath);
+      } else {
+        fs.linkSync(tmpPath, destPath);
+        fs.rmSync(tmpPath, { force: true });
+      }
+    } catch (e) {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // best effort
+        }
+      }
+      if (created) fs.rmSync(tmpPath, { force: true });
+      if (
+        created &&
+        !force &&
+        (e as NodeJS.ErrnoException).code === "EEXIST"
+      ) {
+        throw new Error(
+          `File already exists: ${destPath}. Pass --force to overwrite it.`,
+          { cause: e },
+        );
+      }
+      throw e;
+    }
+  }
+
+  public async saveTemplate(opts: {
+    templateId: string;
+    outPath: string; // absolute
+    chainId: number;
+    envId?: string;
+    envIsDefault?: boolean;
+    duration?: number;
+    paymentToken?: string;
+    resources?: ComputeResourceRequest[];
+    userData?: Record<string, unknown>;
+    outputBucketId?: string;
+    reference?: boolean;
+    force?: boolean;
+  }): Promise<string> {
+    const { templates, envs } = await this.fetchTemplateContext(
+      this.oceanNodeUrl,
+      false,
+    );
+    const resolved = resolveTemplateStart({
+      templateId: opts.templateId,
+      templates,
+      envs,
+      chainId: opts.chainId,
+      envId: opts.envId,
+      envIsDefault: opts.envIsDefault,
+      paymentToken: opts.paymentToken,
+      duration: opts.duration,
+      resources: opts.resources,
+      userData: opts.userData,
+      envAccess: await this.resolveEnvAccess(envs),
+      allowMissingRequired: true,
+    });
+
+    const dir = path.dirname(opts.outPath);
+    const dockerfileName = `${path
+      .basename(opts.outPath)
+      .replace(/\.json$/i, "")}.Dockerfile`;
+    const dockerfilePath = path.join(dir, dockerfileName);
+    const { spec, dockerfileContent } = buildServiceSpec(resolved, {
+      reference: opts.reference,
+      outputBucketId: opts.outputBucketId,
+      dockerfileRelPath: `./${dockerfileName}`,
+    });
+
+    fs.mkdirSync(dir, { recursive: true });
+    // No-replace guard for BOTH output files, enforced in the method itself (not only in the CLI
+    // action) so a direct caller cannot silently overwrite either file.
+    if (!opts.force) {
+      for (const p of [
+        opts.outPath,
+        dockerfileContent !== undefined ? dockerfilePath : undefined,
+      ]) {
+        if (p && fs.existsSync(p)) {
+          throw new Error(
+            `File already exists: ${p}. Pass --force to overwrite it.`,
+          );
+        }
+      }
+    }
+
+    // Stage the Dockerfile under a UNIQUE name rather than its shared final path, and place it at
+    // the final name only after the JSON is published. That way, if the JSON cannot be published,
+    // cleanup only ever removes THIS call's own staging file — never a Dockerfile a competing
+    // export placed at the final path, even one whose content is identical to ours. (Path- and
+    // content-based cleanup of the shared final file cannot establish ownership between two
+    // concurrent exports of the same template.)
+    let dockerfileStaging: string | undefined;
+    if (dockerfileContent !== undefined) {
+      dockerfileStaging = `${dockerfilePath}.staging-${process.pid}-${Date.now()}-${Math.floor(
+        Math.random() * 1e9,
+      )}`;
+      // The unique name cannot collide, so publishing it as a replace is safe.
+      this.writePrivateFile(dockerfileStaging, dockerfileContent, true);
+    }
+
+    // Validate against the staged Dockerfile (same bytes, temp name), so no file needs to sit at
+    // the final path yet.
+    const validationSpec =
+      dockerfileStaging !== undefined
+        ? { ...spec, dockerfile: `./${path.basename(dockerfileStaging)}` }
+        : spec;
+    const check = validateServiceSpec(validationSpec, { baseDir: dir });
+    if (!check.value) {
+      if (dockerfileStaging) fs.rmSync(dockerfileStaging, { force: true });
+      throw new Error(
+        "Internal error: the generated file would not pass startService --from-json validation.\n" +
+          formatSpecErrors(opts.outPath, check.errors),
+      );
+    }
+
+    // Publish the JSON first. On failure, only our unique staging file is removed; the shared
+    // Dockerfile path is never touched here.
+    try {
+      this.writePrivateFile(
+        opts.outPath,
+        JSON.stringify(spec, null, 2) + "\n",
+        opts.force === true,
+      );
+    } catch (e) {
+      if (dockerfileStaging) fs.rmSync(dockerfileStaging, { force: true });
+      throw e;
+    }
+
+    // The JSON is published; now place the Dockerfile at its final (shared) name.
+    if (dockerfileStaging !== undefined) {
+      try {
+        if (opts.force === true) {
+          fs.renameSync(dockerfileStaging, dockerfilePath);
+        } else {
+          fs.linkSync(dockerfileStaging, dockerfilePath);
+          fs.rmSync(dockerfileStaging, { force: true });
+        }
+      } catch (e) {
+        fs.rmSync(dockerfileStaging, { force: true });
+        // A concurrent export of the SAME template may have already placed an identical Dockerfile
+        // here; our just-published JSON resolves against it, so EEXIST is acceptable. Anything else
+        // is a real failure.
+        if (!(opts.force !== true && (e as NodeJS.ErrnoException).code === "EEXIST")) {
+          throw e;
+        }
+      }
+    }
+
+    console.log(
+      chalk.green(
+        `Saved template "${resolved.template.id}" to ${opts.outPath}`,
+      ),
+    );
+    if (dockerfileContent !== undefined) {
+      console.log(`Dockerfile written to ${dockerfilePath}`);
+    }
+    for (const note of resolved.notes) console.log(`Note: ${note}`);
+    if (resolved.missingRequired.length) {
+      console.log(
+        chalk.yellow(
+          `Edit before starting: replace ${USER_DATA_PLACEHOLDER} for ${resolved.missingRequired.join(", ")}`,
+        ),
+      );
+    }
+    const optional = (resolved.template.userConfigurableEnvVars ?? [])
+      .map((v) => v.key)
+      .filter(
+        (k) =>
+          !(k in resolved.userData) && !resolved.missingRequired.includes(k),
+      );
+    if (optional.length) {
+      console.log(
+        `Optional variables you can add under "userData": ${optional.join(", ")}`,
+      );
+    }
+    console.log(
+      chalk.yellow(
+        "The file may contain secrets (userData). Keep it out of version control.",
+      ),
+    );
+    console.log(`Start it with: startService --from-json ${opts.outPath}`);
+    return opts.outPath;
   }
 
   public async getServiceStatus(

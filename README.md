@@ -197,7 +197,7 @@ Added chains persist to the [configuration file](#configuration) (`~/.ocean/cli/
 | --- | --- | --- |
 | Chain-agnostic | reads, jobs, storage, auth tokens, node/chain management | Default (or any registered) chain; node/chain management does not sign |
 | DDO-implied | `publish`, `publishAlgo`, `editAsset`, `allowAlgo`, `download` | The DDO's own `chainId` |
-| Explicit | `mintOcean`, all escrow, all access-list, `startService`, `extendService`, `startCompute`, `startFreeCompute` | `--chainId <id>`, else the default chain, else an error listing configured chains |
+| Explicit | `mintOcean`, all escrow, all access-list, `startService`, `extendService`, `startTemplate`, `saveTemplate`, `startCompute`, `startFreeCompute` | `--chainId <id>`, else the default chain, else an error listing configured chains |
 
 For `startCompute`, `--chainId` is the **payment/escrow** chain only; each asset is ordered on its own DDO chain, so one job can span chains. Every chain involved must be a registered RPC. For `startFreeCompute` it only selects the signing chain.
 
@@ -266,7 +266,13 @@ ocean-cli startCompute --accept true -- '["did:op:dataset",{"fileObject":{"type"
 An on-demand service is a long-running container that stays up until it expires, is stopped, or is extended, reachable at `http://<nodeHost>:<hostPort>`. Escrow must be funded and authorized first.
 
 ```bash
-ocean-cli getServiceTemplates                              # alias serviceTemplates
+ocean-cli getServiceTemplates                              # catalogue; --category llm, --kind bundle, --all, --raw
+ocean-cli getServiceTemplate <templateId>                  # full detail of one template (--full for command/Dockerfile)
+ocean-cli startTemplate <templateId>                       # start it; env, token, duration, resources chosen for you
+ocean-cli startTemplate <templateId> --set HF_TOKEN=hf_xxx --duration 7200 --dry-run
+ocean-cli startTemplate <templateId> '{"duration":7200,"userData":{"HF_TOKEN":"hf_xxx"}}'
+ocean-cli saveTemplate <templateId> ./my-service.json      # write a file for startService --from-json
+ocean-cli startService --from-json ./my-service.json
 
 # Fund escrow and authorize the env's consumer address (maxLockSeconds >= duration + 3600)
 ocean-cli depositEscrow 0x<token> 100
@@ -299,6 +305,33 @@ ocean-cli stopService <serviceId>
 - `--metadata` adds owner labels or overrides the automatic ones (your keys win). They are stored as-is and in clear, so never put secrets in them: a flat JSON object of string/number/boolean values, at most 1024 characters as JSON. On `restartService`, `--metadata` replaces the stored labels; omit it to keep them.
 - `getServiceStatus` shows your services in full; `getServices` lists all owners' services with the image spec stripped and supports `--status`, `--include-all`, `--from`.
 - `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears). `--ports` **replaces** the exposed ports (`container[:hostPort]`, comma-separated); `--ports ''` or `--ports none` clears all ports, and omitting `--ports` keeps the current ones. A port change applies independently of the REUSE/RESPEC rule, like `--cmd`. `exposedPorts` is never sent on restart.
+
+#### Templates
+
+A node publishes *service templates*: predefined services (image, ports, command, recommended resources, and the variables you may set). `startTemplate` resolves everything `startService` needs from the template and the node, in this order:
+
+1. Offline checks: `[params]` (an inline JSON object or a path to a JSON file, using the `startService --from-json` keys — but **not** the image-defining ones: `template`, `image`, `tag`, `checksum`, `dockerfile` and `additionalDockerFiles` are rejected, since the image comes from the template. The supported overrides are `env`, `duration`, `paymentToken`, `resources`, `userData`/`userDataFile`, `ports`, `cmd`, `entrypoint`, `outputBucketId`, `chainId`, `subsidyProviders`, `accept`, `wait`, `timeout`), `--set`, `--user-data`, `--user-data-file`, `--resources`, `--subsidyProviders`. Any problem stops before the network.
+2. Payment chain: `--chainId` → `params.chainId` → the active chain.
+3. Variables (`userData`), merged later-wins: `params.userData`/`userDataFile` → `--user-data-file` → `--user-data` → `--set`.
+4. Fetch templates and environments from the node.
+5. Work out which environments the wallet may use (environment access lists are checked client-side).
+6. Pick environment, token, duration, resources, fill the GPU-count variable, validate variables and required ones.
+7. Print the plan (variable **keys** only, never values) and the estimated cost, then pay (unless `--dry-run`).
+
+The defaults, when you do not pass them:
+
+- **Environment** (`--env`): the one chosen by `setNodeEnv`, else the cheapest environment that can run the template on the payment chain **and that this wallet is allowed to use** (ties: lowest id). If the `setNodeEnv` environment no longer fits (it is gone or unusable on this node), resolution prints a note and falls back to automatic selection; pass `--env <id>` to **require** a specific environment — an explicit `--env` that does not fit is a hard error, not a fallback. "Cheapest" compares the raw per-environment cost numbers as-is: when eligible environments price in **different tokens** those values are **not** converted, so the ranking is only meaningful within one token — inspect the listed candidates and pin one with `--env` when they differ. The choice is printed; other candidates are listed.
+- **Access**: an environment restricted by an access list is skipped when this wallet is not allowed (an address allow-list or an on-chain balance of a listed access-list contract). A list that cannot be read (no RPC configured for its chain, or the read fails) is not checked: the environment stays usable, ranks after every verified one, and a note is printed. The node remains the authority: if you are not allowed it rejects the start — but, depending on the node, this can happen **after** the CLI has already submitted the escrow deposit and authorization for the service. Those funds stay in your escrow balance and can be withdrawn (`withdrawFromEscrow`); do not assume rejection happens before any on-chain payment step.
+- **Payment token** (`--token`): the environment's only token on the payment chain. Several tokens → error asking for `--token`.
+- **Duration** (`--duration`): 3600 s, clamped into the environment's service duration bounds.
+- **Resources** (`--resources`): cpu/ram/disk sized from the template's recommendation; GPU from the cheapest layout that fits. If the template names a GPU-count variable, it is set to the booked GPU count (or, when you set it, it forces the layout). If you pass `--resources` yourself, those exact resources are used and the GPU-count variable is **left as-is** — unset unless you set it, never auto-filled; a GPU count in `--resources` that conflicts with a GPU-count variable you did set is rejected.
+- **Required variables**: a required variable with no value is an error for `startTemplate` (before any payment). There is no interactive prompting.
+
+`startTemplate --dry-run` prints the resolved plan and the estimated cost and stops — no escrow check, no payment. The estimate is the environment's full price for the chosen resources and duration (it does **not** apply any prepaid-subsidy reduction, which is computed only on a real start); `--subsidyProviders` does not change this dry-run figure.
+
+`saveTemplate <templateId> [file]` runs the same resolution and writes a `startService --from-json` file (default `./<templateId>.service.json`, mode `0600`, never overwritten without `--force`). It is self-contained by default (image, tag/checksum, ports, command, entrypoint copied); `--reference` writes `"template": "<id>"` instead. Missing required variables are written as `"REPLACE_ME"` with a warning; `startService` refuses to start while a value still equals `REPLACE_ME`. A template that builds from an inline Dockerfile writes the Dockerfile next to the JSON and references it by a relative path. The generated file is validated before writing, so it is guaranteed to load with `startService --from-json`. Nothing is paid.
+
+`getServiceTemplates` no longer prints the full JSON by default; pass `--raw` for the `Service templates: [...]` line.
 
 ### Start from a JSON file
 
@@ -372,6 +405,7 @@ and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subs
 | `metadata` | object | no | Flat object of string/number/boolean values, at most 1024 characters as JSON |
 | `chainId` | number | no | Integer >= 1 |
 | `subsidyProviders` | array or `"none"` | no | As `startCompute` |
+| `outputBucketId` | string | no | Non-empty |
 | `accept` | boolean | no | |
 | `wait` | boolean | no | |
 | `timeout` | number | no | Integer >= 1 (seconds) |
@@ -557,7 +591,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 
 ## Command reference
 
-79 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
+82 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
 
 | Command | Aliases | Arguments | Options |
 | --- | --- | --- | --- |
@@ -590,8 +624,11 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `stopCompute` | | `[jobId]` | `-j, --job` |
 | `getJobStatus` | | `[jobId]` | `-j, --job` |
 | `downloadJobResults` | | `<jobId> <index> [folder]` | |
-| `getServiceTemplates` | `serviceTemplates` | `[node]` | `-n, --node` |
-| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--metadata`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders`, `-e, --env`, `--from-json` |
+| `getServiceTemplates` | `serviceTemplates` | `[node]` | `-n, --node`, `--category`, `--kind`, `--all`, `--raw` |
+| `getServiceTemplate` | `serviceTemplate`, `showTemplate` | `<templateId>` | `-n, --node`, `--full` |
+| `startTemplate` | `runTemplate` | `<templateId> [params]` | `-e, --env`, `-d, --duration`, `-t, --token`, `-r, --resources`, `-s, --set`, `-u, --user-data`, `--user-data-file`, `--output-bucket`, `--dry-run`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders` |
+| `saveTemplate` | `exportTemplate` | `<templateId> [file]` | `-o, --output`, `-e, --env`, `-d, --duration`, `-t, --token`, `-r, --resources`, `-s, --set`, `-u, --user-data`, `--user-data-file`, `--output-bucket`, `--chainId`, `--reference`, `--force` |
+| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--metadata`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders`, `--output-bucket`, `-e, --env`, `--from-json` |
 | `getServiceStatus` | `myServices` | `[serviceId]` | `-s, --service`, `-v, --verbose` |
 | `getServices` | `listServices` | `[node]` | `-n, --node`, `--status`, `--include-all`, `--from`, `-v, --verbose` |
 | `serviceLogs` | `computeServiceLogs` | `[serviceId]` | `-s, --service`, `--since` |

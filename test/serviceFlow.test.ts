@@ -3,6 +3,7 @@ import fs from "fs";
 import os, { homedir } from "os";
 import path from "path";
 import { runCommand } from "./util.js";
+import { loadServiceSpec } from "../src/jobSpec.js";
 
 /**
  * Service-on-Demand (Service-on-Demand) end-to-end flow.
@@ -48,6 +49,7 @@ describe("Ocean CLI Service-on-Demand", function () {
   let oceanToken: string;
   let serviceId: string;
   let serviceIdFromJson: string;
+  let tmpDir: string;
 
   const getAddresses = () => {
     const data = JSON.parse(
@@ -81,10 +83,11 @@ describe("Ocean CLI Service-on-Demand", function () {
       process.env.ADDRESS_FILE ||
       `${homedir()}/.ocean/ocean-contracts/artifacts/address.json`;
     oceanToken = getAddresses().Ocean;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocean-cli-tpl-"));
   });
 
   it("lists service templates with 'getServiceTemplates'", async function () {
-    const output = await runCommand(`npm run cli getServiceTemplates`);
+    const output = await runCommand(`npm run cli getServiceTemplates -- --raw`);
 
     if (output.includes("no Service-on-Demand templates")) {
       console.log("Node has no service templates — skipping lifecycle.");
@@ -102,6 +105,91 @@ describe("Ocean CLI Service-on-Demand", function () {
     // Operator secrets must never leak: only env-var KEYS are exposed.
     expect(template).to.not.have.property("envVars");
     expect(output).to.not.match(/JUPYTER_TOKEN\s*[:=]/i);
+    expect(output).to.contain("template(s) shown");
+  });
+
+  it("shows one template with 'getServiceTemplate'", async function () {
+    if (skipLifecycle) this.skip();
+    const output = await runCommand(
+      `npm run cli getServiceTemplate ${template.id}`,
+    );
+    expect(output).to.contain(template.id);
+    expect(output).to.contain("environments:");
+    expect(output).to.contain(`Start it: startTemplate ${template.id}`);
+  });
+
+  it("saves a template with 'saveTemplate' as a valid --from-json file", async function () {
+    if (skipLifecycle) this.skip();
+    const file = path.join(tmpDir, "saved.service.json");
+    let output: string;
+    try {
+      output = await runCommand(
+        `npm run cli saveTemplate ${template.id} "${file}"`,
+      );
+    } catch (e: any) {
+      // A stock node may have no environment able to run its own templates.
+      const text =
+        String(e?.stdout ?? "") +
+        String(e?.stderr ?? "") +
+        String(e?.message ?? e);
+      if (text.includes("No compute environment on this node can run")) {
+        console.log("No environment fits the template — skipping.");
+        this.skip();
+        return;
+      }
+      throw e;
+    }
+    expect(output).to.contain("Saved template");
+    // The saved file must be accepted by the --from-json loader (validation only, no start).
+    expect(() => loadServiceSpec(file)).to.not.throw();
+    const spec = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect(spec.image).to.equal(template.image);
+    expect(spec.env).to.be.a("string");
+    expect(spec.duration).to.be.a("number");
+    expect(spec.resources).to.be.an("array");
+    expect(spec).to.not.have.property("template");
+
+    // A second run must refuse to overwrite — and specifically because the file exists,
+    // not because of some unrelated error.
+    let refusal = "";
+    try {
+      await runCommand(`npm run cli saveTemplate ${template.id} "${file}"`);
+    } catch (e: any) {
+      refusal =
+        String(e?.stdout ?? "") +
+        String(e?.stderr ?? "") +
+        String(e?.message ?? e);
+    }
+    expect(refusal, "saveTemplate overwrote an existing file").to.contain(
+      "already exists",
+    );
+  });
+
+  it("resolves a template with 'startTemplate --dry-run' without paying", async function () {
+    if (skipLifecycle) this.skip();
+    const required = (template.userConfigurableEnvVars ?? [])
+      .filter((v: any) => v.required)
+      .map((v: any) => v.key);
+    if (required.length) this.skip(); // needs template-specific values
+    let output: string;
+    try {
+      output = await runCommand(
+        `npm run cli startTemplate ${template.id} -- --dry-run`,
+      );
+    } catch (e: any) {
+      const text =
+        String(e?.stdout ?? "") +
+        String(e?.stderr ?? "") +
+        String(e?.message ?? e);
+      if (text.includes("No compute environment on this node can run")) {
+        this.skip();
+        return;
+      }
+      throw e;
+    }
+    expect(output).to.contain("Estimated cost:");
+    expect(output).to.contain("Dry run: nothing was started");
+    expect(output).to.not.contain("ServiceID:");
   });
 
   it("finds a compute environment with services enabled", async function () {
@@ -303,6 +391,7 @@ describe("Ocean CLI Service-on-Demand", function () {
   });
 
   after(async function () {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
     // Best-effort teardown if a mid-flow failure left the service running.
     if (skipLifecycle) return;
     for (const id of [serviceId, serviceIdFromJson]) {

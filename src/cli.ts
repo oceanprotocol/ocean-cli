@@ -3019,7 +3019,7 @@ export async function createCLI() {
         );
       }
       const inputs = collectTemplateInputs(options, file);
-      const subsidyProviders =
+      let subsidyProviders =
         options.subsidyProviders !== undefined
           ? parseSubsidyProviders(options.subsidyProviders)
           : file?.subsidyProviders;
@@ -3031,6 +3031,14 @@ export async function createCLI() {
       const commands = new Commands(signer, chainId);
       const paymentChainId = await routeExplicit(commands, inputs.chainFlag);
       if (paymentChainId === null) return;
+
+      // With no explicit --subsidyProviders flag, merge the user's enabled saved providers for the
+      // payment chain with the node's advertised set (same resolution as the startService action).
+      // A no-op when the flag was explicit, including `none`.
+      subsidyProviders = await commands.resolveJobSubsidyProviders(
+        subsidyProviders,
+        paymentChainId,
+      );
 
       // 3. Resolve against the node and start.
       // A supplied --timeout must be a positive integer (intFlag yields NaN for a non-numeric
@@ -3060,6 +3068,7 @@ export async function createCLI() {
         wait: waitFromCli ? options.wait : (file?.wait ?? options.wait),
         timeout: cliTimeout ?? file?.timeout,
         subsidyProviders,
+        metadata: file?.metadata,
       });
     });
 

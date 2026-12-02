@@ -237,7 +237,10 @@ to `Commands.startService`; `Commands.saveTemplate` writes it through `buildServ
 The node's `SERVICE_START` takes no template id, so the client always copies image/ports/command.
 Environment access lists (`env.access`) are checked client-side in `Commands.resolveEnvAccess`
 (one `balanceOf` read per distinct access-list contract; a chain with no RPC → "unknown"), but
-the node remains the authority and rejects an unauthorized start before any payment.
+the node remains the authority. If the caller is not allowed the node rejects the start — but,
+depending on the node, that rejection can land **after** the CLI has already submitted the escrow
+deposit and authorization, so those funds may sit in escrow (withdrawable via `withdrawFromEscrow`)
+even when the service never starts. The plan note for an unverifiable access list says so.
 
 ### Transport: HTTP vs P2P, and node selection (`src/nodeConnection.ts`)
 

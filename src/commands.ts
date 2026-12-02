@@ -2832,6 +2832,7 @@ export class Commands {
     wait?: boolean;
     timeout?: number;
     subsidyProviders?: string[];
+    metadata?: ServiceMetadata;
   }): Promise<ServiceJob | undefined> {
     const { templates, envs } = await this.fetchTemplateContext(
       this.oceanNodeUrl,
@@ -2877,6 +2878,9 @@ export class Commands {
       wait: opts.wait,
       timeout: opts.timeout,
       subsidyProviders: opts.subsidyProviders,
+      // Owner labels from the params file; startService merges the template's auto-labels under
+      // these (user keys win), exactly as a direct startService --template would.
+      metadata: opts.metadata,
     });
   }
 

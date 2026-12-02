@@ -147,13 +147,14 @@ describe("Ocean CLI Admin commands (zz, needs Barge)", function () {
       expect(out).to.contain("Transaction: 0x");
     } catch (error: any) {
       // No / low native balance on the node wallet is not a CLI failure — skip
-      // rather than fail (which, under mocha `bail`, would abort the suite).
-      // Match only a node insufficient-funds error; a bare "balance" substring
-      // would also swallow balance-lookup RPC errors, which are real failures.
+      // rather than fail (which, under mocha `bail`, would abort the suite). Match
+      // only a specific insufficient-funds error: a bare "balance" would swallow
+      // balance-lookup RPC errors, and a bare "insufficient" would swallow e.g.
+      // "insufficient permissions" — both real failures we must surface.
       const stderr = (error.stderr || "").toLowerCase();
       if (
         stderr.includes("amount too high") ||
-        stderr.includes("insufficient")
+        stderr.includes("insufficient funds")
       ) {
         this.skip();
       } else {

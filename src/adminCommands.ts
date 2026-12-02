@@ -10,6 +10,7 @@
 // ever pass the Signer: the node rejects auth tokens for admin commands.
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import chalk from "chalk";
 import { stdin as input, stdout as output } from "node:process";
 import { createInterface } from "readline/promises";
@@ -261,13 +262,6 @@ export async function confirmOrAbort(
   }
 }
 
-// Truncate a value's JSON for a confirmation preview line.
-function truncateJson(value: unknown, max = 80): string {
-  const s = JSON.stringify(value);
-  if (s === undefined) return "undefined";
-  return s.length > max ? s.slice(0, max) + "…" : s;
-}
-
 // ---------------------------------------------------------------------------
 // Commands (one exported function each). All take (nodeUrl, signer, opts) and
 // return the data they printed, so a later JSON output mode is a thin wrapper.
@@ -290,8 +284,17 @@ export async function downloadNodeLogs(
   signer: Signer,
   opts: DownloadLogsOpts,
 ) {
-  const { output: outDir, last, from, to, maxLogs, module, level, page, all } =
-    opts;
+  const {
+    output: outDir,
+    last,
+    from,
+    to,
+    maxLogs,
+    module,
+    level,
+    page,
+    all,
+  } = opts;
 
   if (!outDir) throw new Error("An output directory is required.");
 
@@ -436,9 +439,7 @@ export async function getNodeStatus(
   console.log(`${bold("Node:")}        ${status.id}`);
   console.log(`${bold("Address:")}     ${status.address}`);
   console.log(`${bold("Version:")}     ${status.version}`);
-  console.log(
-    `${bold("Transports:")}  http=${status.http} p2p=${status.p2p}`,
-  );
+  console.log(`${bold("Transports:")}  http=${status.http} p2p=${status.p2p}`);
   console.log(`${bold("Chains:")}      ${nodeChainIds(status).join(", ")}`);
 
   let maintenanceLine: string;
@@ -541,21 +542,33 @@ export async function getNodeConfig(
     // The node masks its privateKey, but the rest of the config may hold other
     // secrets (RPC API keys, DB/typesense credentials). `mode` on writeFileSync
     // only applies when the file is *created*, so writing over an existing
-    // world-readable destination would leak them. Write to a fresh 0600 temp
-    // file in the same directory and atomically rename it into place, so the
-    // secrets are never readable by other users and a partial write never
-    // clobbers the destination.
+    // world-readable destination would leak them. Write to a private temp file
+    // in the same directory and atomically rename it into place, so the secrets
+    // are never readable by other users and a partial write never clobbers the
+    // destination. The temp name is randomized and created exclusively (wx +
+    // O_EXCL) so we can neither follow a pre-planted symlink nor overwrite an
+    // attacker-staged file; cleanup only removes a temp WE created.
     const dir = path.dirname(opts.file);
-    const tmp = path.join(dir, `.${path.basename(opts.file)}.${process.pid}.tmp`);
+    const tmp = path.join(
+      dir,
+      `.${path.basename(opts.file)}.${process.pid}.${crypto
+        .randomBytes(6)
+        .toString("hex")}.tmp`,
+    );
+    let created = false;
     try {
-      fs.writeFileSync(tmp, pretty, { mode: 0o600 });
-      fs.chmodSync(tmp, 0o600); // belt-and-braces: enforce perms despite umask
+      // wx: O_CREAT | O_EXCL — fails if the path already exists (incl. a symlink),
+      // and the mode is applied on this fresh creation.
+      fs.writeFileSync(tmp, pretty, { mode: 0o600, flag: "wx" });
+      created = true;
       fs.renameSync(tmp, opts.file);
     } catch (e) {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        /* nothing to clean up */
+      if (created) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          /* best-effort cleanup of the temp we created */
+        }
       }
       throw e;
     }
@@ -622,7 +635,9 @@ export async function setNodeConfig(
   if ("over" in patch) {
     delete patch.over;
     console.log(
-      chalk.yellow('Ignoring "over" (a getNodeConfig artifact, not a config key).'),
+      chalk.yellow(
+        'Ignoring "over" (a getNodeConfig artifact, not a config key).',
+      ),
     );
   }
   if ("keys" in patch) {
@@ -658,25 +673,23 @@ export async function setNodeConfig(
   );
 
   // 5. Confirm (the node shallow-merges top-level keys: each listed key is replaced whole).
+  // A config patch can carry secrets under many keys — the node's private key
+  // (`keys`), RPC URLs with embedded credentials (`supportedNetworks`), and DB /
+  // Typesense passwords among others — and this preview is printed even with
+  // --accept and even if the user then declines. There is no reliable allowlist
+  // of "safe" keys, so we never print values: the preview lists only the NAMES of
+  // the keys being replaced (whether each is added or overwritten), which is the
+  // load-bearing fact the user is confirming (the node replaces each key whole).
   const lines = [
-    "The node shallow-merges top-level keys. These keys will be REPLACED as a whole:",
+    "The node shallow-merges top-level keys. Each key below is REPLACED as a whole",
+    "(values hidden — a config patch may contain private keys, RPC credentials, etc.):",
   ];
-  // Keys whose values routinely carry secrets: `keys` holds the node's private
-  // key (a rotation patch contains it in cleartext), and `supportedNetworks`
-  // holds RPC URLs that often embed API keys. Printing either to stdout would
-  // leak it to the terminal, scrollback and CI logs, so the preview only names
-  // the key — regardless of --accept or whether the user then declines.
-  const SENSITIVE_PREVIEW_KEYS = new Set(["keys", "supportedNetworks"]);
   for (const key of Object.keys(patch)) {
-    if (SENSITIVE_PREVIEW_KEYS.has(key)) {
-      lines.push(`  ${key}: <redacted> -> <redacted>`);
-      continue;
-    }
-    lines.push(
-      `  ${key}: ${truncateJson(
-        (current as Record<string, unknown>)?.[key],
-      )} -> ${truncateJson(patch[key])}`,
-    );
+    const action =
+      current && typeof current === "object" && key in current
+        ? "overwrite"
+        : "add";
+    lines.push(`  ${key} (${action})`);
   }
   if (!(await confirmOrAbort(lines, `Push this config to ${nodeUrl}?`, accept)))
     return;
@@ -775,9 +788,7 @@ export async function reindexTx(
   const res = await callNode("reindexTx", () =>
     ProviderInstance.reindexTx(nodeUrl, signer, id, tx),
   );
-  console.log(
-    chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`),
-  );
+  console.log(chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`));
   return res;
 }
 
@@ -812,9 +823,7 @@ export async function reindexChain(
   const res = await callNode("reindexChain", () =>
     ProviderInstance.reindexChain(nodeUrl, signer, id, blockNum),
   );
-  console.log(
-    chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`),
-  );
+  console.log(chalk.green(`Reindex queued: job ${res.jobId} (${res.status})`));
   return res;
 }
 

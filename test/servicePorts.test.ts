@@ -2,7 +2,10 @@ import { expect } from "chai";
 import { ServiceJob } from "@oceanprotocol/lib";
 import { parseServicePorts, parseServicePortsAllowEmpty } from "../src/cli.js";
 import { summarizeServiceOnDemand } from "../src/helpers.js";
-import { printServiceJob } from "../src/serviceHelpers.js";
+import {
+  printServiceJob,
+  preflightServicePorts,
+} from "../src/serviceHelpers.js";
 
 // Capture everything printServiceJob writes to stdout for one call.
 function captureServiceJob(job: ServiceJob): string {
@@ -186,6 +189,80 @@ describe("service ports", function () {
     it("omits the requested host ports line when there are none", () => {
       const out = captureServiceJob(makeJob({ requestedHostPorts: {} }));
       expect(out).to.not.contain("requested host ports");
+    });
+  });
+
+  describe("preflightServicePorts", () => {
+    const sod = {
+      hostPortRange: [30000, 30100] as [number, number],
+      usedHostPorts: [30005, 30006],
+      maxPortsPerService: 2,
+    };
+
+    it("returns [] when the env advertises no serviceOnDemand", () => {
+      expect(
+        preflightServicePorts(
+          [{ containerPort: 8080, hostPort: 30010 }],
+          undefined,
+        ),
+      ).to.deep.equal([]);
+    });
+
+    it("returns [] with no ports", () => {
+      expect(preflightServicePorts(undefined, sod)).to.deep.equal([]);
+      expect(preflightServicePorts([], sod)).to.deep.equal([]);
+    });
+
+    it("passes a valid in-range, free pin", () => {
+      expect(
+        preflightServicePorts([{ containerPort: 8080, hostPort: 30010 }], sod),
+      ).to.deep.equal([]);
+    });
+
+    it("does not flag auto-allocated ports (no hostPort)", () => {
+      expect(
+        preflightServicePorts([{ containerPort: 8080 }], sod),
+      ).to.deep.equal([]);
+    });
+
+    it("flags a host port outside the range", () => {
+      const out = preflightServicePorts(
+        [{ containerPort: 8080, hostPort: 40000 }],
+        sod,
+      );
+      expect(out).to.have.length(1);
+      expect(out[0]).to.match(/outside.*range 30000-30100/);
+    });
+
+    it("flags a host port already in use", () => {
+      const out = preflightServicePorts(
+        [{ containerPort: 8080, hostPort: 30005 }],
+        sod,
+      );
+      expect(out).to.have.length(1);
+      expect(out[0]).to.match(/already in use/);
+    });
+
+    it("flags more ports than maxPortsPerService", () => {
+      const out = preflightServicePorts(
+        [
+          { containerPort: 8080, hostPort: 30010 },
+          { containerPort: 8081, hostPort: 30011 },
+          { containerPort: 8082 },
+        ],
+        sod,
+      );
+      expect(out.some((m) => /at most 2 per service/.test(m))).to.equal(true);
+    });
+
+    it("reports a port only once (range takes priority over in-use)", () => {
+      // 40000 is out of range; it must not also be reported as in-use.
+      const out = preflightServicePorts(
+        [{ containerPort: 8080, hostPort: 40000 }],
+        { ...sod, usedHostPorts: [40000], maxPortsPerService: 5 },
+      );
+      expect(out).to.have.length(1);
+      expect(out[0]).to.match(/outside/);
     });
   });
 });

@@ -90,6 +90,7 @@ import {
   quoteServicePayerShare,
   fundServiceEscrow,
   pollServiceStatus,
+  preflightServicePorts,
   printServiceJob,
   formatExpiry,
   statusLabel,
@@ -2360,6 +2361,20 @@ export class Commands {
       if (opts.ports?.length) {
         ports = opts.ports;
         exposedPorts = opts.ports.map((p) => p.containerPort);
+
+        // Pre-flight the pins against the env's Service-on-Demand discovery BEFORE
+        // we deposit escrow / spend gas. The node is still authoritative, but an
+        // out-of-range / taken / over-limit pin is caught here instead of only
+        // after funding, when the start handler would 400.
+        const portProblems = preflightServicePorts(ports, env.serviceOnDemand);
+        if (portProblems.length > 0) {
+          console.error(chalk.red("Cannot pin the requested host port(s):"));
+          for (const m of portProblems) console.error(chalk.red(`  - ${m}`));
+          console.error(
+            "Discover free host ports with: npm run cli getComputeEnvironments",
+          );
+          return;
+        }
       }
       if (opts.cmd) dockerCmd = opts.cmd;
       if (opts.entrypoint) dockerEntrypoint = opts.entrypoint;

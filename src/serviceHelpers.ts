@@ -9,6 +9,7 @@ import {
   ComputeEnvironment,
   ComputeResource,
   ComputeResourceRequest,
+  ServicePortRequest,
   ServiceJob,
   ServiceStatusNumber,
   ServiceTemplatePublic,
@@ -499,6 +500,57 @@ function relativeTime(ms: number): string {
   const rem = mins % 60;
   const label = `${hours}h${rem ? ` ${rem}m` : ""}`;
   return diff >= 0 ? `in ${label}` : `${label} ago`;
+}
+
+/**
+ * Best-effort client-side pre-flight of pinned host ports against an env's
+ * Service-on-Demand discovery, run BEFORE any escrow deposit so an obviously
+ * doomed pin (out of range / already taken / too many ports) fails fast instead
+ * of costing gas + an escrow deposit and only then getting a 400 from the node's
+ * start handler. Returns a list of human-readable problems (empty = looks OK).
+ *
+ * The node's start-handler reservation stays authoritative and charge-safe; this
+ * only catches the common mistakes the discovery snapshot can already see.
+ * `usedHostPorts` is a snapshot, so an "already in use" verdict can race, but
+ * erring toward not spending beats silently funding a request that will 400.
+ * When the env advertises no `serviceOnDemand` (older node), returns [] — there
+ * is nothing to check against and the node remains the authority.
+ */
+export function preflightServicePorts(
+  ports: ServicePortRequest[] | undefined,
+  serviceOnDemand:
+    | {
+        hostPortRange?: [number, number];
+        usedHostPorts?: number[];
+        maxPortsPerService?: number;
+      }
+    | undefined,
+): string[] {
+  if (!ports?.length || !serviceOnDemand) return [];
+  const problems: string[] = [];
+  const [start, end] = serviceOnDemand.hostPortRange ?? [];
+  const hasRange = typeof start === "number" && typeof end === "number";
+  const used = new Set(serviceOnDemand.usedHostPorts ?? []);
+  const max = serviceOnDemand.maxPortsPerService;
+
+  if (typeof max === "number" && ports.length > max) {
+    problems.push(
+      `declares ${ports.length} port(s) but this environment allows at most ${max} per service`,
+    );
+  }
+  for (const p of ports) {
+    if (p.hostPort === undefined) continue; // auto-allocated: node picks a free one
+    if (hasRange && (p.hostPort < start! || p.hostPort > end!)) {
+      problems.push(
+        `host port ${p.hostPort} is outside this environment's range ${start}-${end}`,
+      );
+    } else if (used.has(p.hostPort)) {
+      problems.push(
+        `host port ${p.hostPort} is already in use on this environment`,
+      );
+    }
+  }
+  return problems;
 }
 
 export function printServiceJob(

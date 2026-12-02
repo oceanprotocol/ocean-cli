@@ -118,15 +118,28 @@ export async function getStatusOrThrow(
 }
 
 /**
+ * Does the node publish any admin access list the caller could be a member of?
+ *
+ * The node reports `allowedAdmins.accessLists` as a **per-chain map**
+ * `{ [chainId]: contractAddress[] }` (ocean.js >= 11.0.0-next.4; next.3 mistyped
+ * it as a flat `string[]`). A wallet can be an admin via a list on ANY chain, so
+ * a non-empty list under any chain means the node *might* authorize it. We also
+ * accept a bare array defensively, so an older node's flat form still counts.
+ */
+export function hasAdminAccessList(accessLists: unknown): boolean {
+  if (!accessLists || typeof accessLists !== "object") return false;
+  if (Array.isArray(accessLists)) return accessLists.length > 0; // legacy flat form
+  return Object.values(accessLists as Record<string, unknown>).some(
+    (v) => Array.isArray(v) && v.length > 0,
+  );
+}
+
+/**
  * Where an address stands against the node's published admin set.
  *  - "direct": in allowedAdmins.addresses
  *  - "maybe":  not listed, but the node has an admin access list (membership is
  *              on-chain; only the node can tell for sure)
  *  - "no":     neither
- *
- * Note: lib v11 types `allowedAdmins.accessLists` as `string[] | null` (a flat
- * list of access-list contract addresses), not a per-chain map. We treat a
- * non-empty array as "there is an access list to check".
  */
 export function adminStanding(
   status: NodeStatus,
@@ -136,8 +149,7 @@ export function adminStanding(
   const target = address.toLowerCase();
   if (addresses.some((a) => a?.toLowerCase() === target)) return "direct";
 
-  const accessLists = status.allowedAdmins?.accessLists;
-  if (Array.isArray(accessLists) && accessLists.length > 0) return "maybe";
+  if (hasAdminAccessList(status.allowedAdmins?.accessLists)) return "maybe";
 
   return "no";
 }
@@ -472,7 +484,8 @@ export async function getNodeStatus(
   const admins = status.allowedAdmins?.addresses ?? [];
   console.log(`${bold("Admins:")}      ${admins.join(", ") || "none"}`);
   const accessLists = status.allowedAdmins?.accessLists;
-  if (Array.isArray(accessLists) && accessLists.length > 0) {
+  if (hasAdminAccessList(accessLists)) {
+    // Per-chain map { chainId: contractAddress[] } (or a legacy flat array).
     console.log(
       `${bold("Admin access lists:")} ${JSON.stringify(accessLists)}`,
     );

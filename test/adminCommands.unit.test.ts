@@ -125,13 +125,31 @@ describe("adminCommands (unit)", () => {
       } as any);
       expect(adminStanding(none, wallet.address)).to.equal("no");
 
-      // absent + non-empty access list -> maybe
-      const maybe = makeStatus({
+      // absent + non-empty per-chain map (the real ocean-node shape) -> maybe
+      const mapMaybe = makeStatus({
+        allowedAdmins: { addresses: [], accessLists: { "8996": ["0xabc"] } },
+      } as any);
+      expect(adminStanding(mapMaybe, wallet.address)).to.equal("maybe");
+
+      // absent + non-empty legacy flat array (older node) -> maybe
+      const arrMaybe = makeStatus({
         allowedAdmins: { addresses: [], accessLists: ["0xabc"] },
       } as any);
-      expect(adminStanding(maybe, wallet.address)).to.equal("maybe");
+      expect(adminStanding(arrMaybe, wallet.address)).to.equal("maybe");
 
-      // absent + empty access list -> no
+      // absent + empty per-chain map -> no
+      const mapEmpty = makeStatus({
+        allowedAdmins: { addresses: [], accessLists: {} },
+      } as any);
+      expect(adminStanding(mapEmpty, wallet.address)).to.equal("no");
+
+      // absent + per-chain map whose chains are all empty -> no
+      const mapEmptyChains = makeStatus({
+        allowedAdmins: { addresses: [], accessLists: { "8996": [] } },
+      } as any);
+      expect(adminStanding(mapEmptyChains, wallet.address)).to.equal("no");
+
+      // absent + empty flat array -> no
       const empty = makeStatus({
         allowedAdmins: { addresses: [], accessLists: [] },
       } as any);

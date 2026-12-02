@@ -343,6 +343,95 @@ describe("jobSpec", function () {
       });
     }
 
+    it("35a ports legacy number form normalised to {containerPort}", () => {
+      const r = v(base({ ports: [8080, 8888] }));
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.ports).to.deep.equal([
+        { containerPort: 8080 },
+        { containerPort: 8888 },
+      ]);
+    });
+
+    it("35b ports object form (pinned + auto) normalised", () => {
+      const r = v(
+        base({
+          ports: [
+            { containerPort: 8080, hostPort: 30010 },
+            { containerPort: 8888 },
+          ],
+        }),
+      );
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.ports).to.deep.equal([
+        { containerPort: 8080, hostPort: 30010 },
+        { containerPort: 8888 },
+      ]);
+    });
+
+    it("35c ports mixed number + object form", () => {
+      const r = v(
+        base({ ports: [8080, { containerPort: 8081, hostPort: 30011 }] }),
+      );
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.ports).to.deep.equal([
+        { containerPort: 8080 },
+        { containerPort: 8081, hostPort: 30011 },
+      ]);
+    });
+
+    it("35d ports object with bad containerPort", () => {
+      expect(
+        paths(v(base({ ports: [{ containerPort: 0, hostPort: 30010 }] }))),
+      ).to.include("ports[0].containerPort");
+    });
+
+    it("35e ports object with bad hostPort", () => {
+      expect(
+        paths(v(base({ ports: [{ containerPort: 8080, hostPort: 70000 }] }))),
+      ).to.include("ports[0].hostPort");
+    });
+
+    it("35f ports item of wrong type rejected", () => {
+      const r = v(base({ ports: [true] }));
+      expect(paths(r)).to.include("ports[0]");
+      expect(msgOf(r, "ports[0]")).to.contain("containerPort");
+    });
+
+    it("35g duplicate containerPort rejected (consistent with --ports)", () => {
+      const r = v(
+        base({ ports: [8080, { containerPort: 8080, hostPort: 30010 }] }),
+      );
+      expect(paths(r)).to.include("ports[1]");
+      expect(msgOf(r, "ports[1]")).to.contain("duplicate");
+    });
+
+    it("35g2 duplicate hostPort rejected (consistent with --ports)", () => {
+      const r = v(
+        base({
+          ports: [
+            { containerPort: 8080, hostPort: 30010 },
+            { containerPort: 9090, hostPort: 30010 },
+          ],
+        }),
+      );
+      expect(paths(r)).to.include("ports[1].hostPort");
+      expect(msgOf(r, "ports[1].hostPort")).to.contain("duplicate");
+    });
+
+    it("35h unknown key inside a ports object rejected (dropped-pin typo)", () => {
+      const r = v(base({ ports: [{ containerPort: 8080, hostport: 30010 }] }));
+      expect(paths(r)).to.include("ports[0].hostport");
+      expect(msgOf(r, "ports[0].hostport")).to.contain("unknown key");
+    });
+
+    it("35i accepts boundary container/host ports 1 and 65535", () => {
+      const r = v(base({ ports: [{ containerPort: 1, hostPort: 65535 }] }));
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.ports).to.deep.equal([
+        { containerPort: 1, hostPort: 65535 },
+      ]);
+    });
+
     it("36 cmd must be strings", () => {
       expect(paths(v(base({ cmd: ["a", 1] })))).to.include("cmd[1]");
     });

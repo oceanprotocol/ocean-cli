@@ -2767,14 +2767,20 @@ export class Commands {
     const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.floor(
       Math.random() * 1e9,
     )}`;
-    // `created` gates cleanup to the temp file THIS call made (via exclusive `wx`), so a failure
-    // never deletes a pre-existing file at tmpPath. It also tells apart an EEXIST on the temp
-    // create (not yet created) from one on the destination publish (created), so only the latter
+    // `created` gates cleanup to the temp file THIS call made. It is set right after the exclusive
+    // open succeeds (not after the write), so a failure PART-WAY THROUGH writing — e.g. ENOSPC —
+    // still removes the partial temp instead of leaking it. A failed exclusive open leaves a
+    // pre-existing file at tmpPath untouched. `created` also tells apart an EEXIST on the temp
+    // create (not created) from one on the destination publish (created), so only the latter
     // becomes the "destination already exists" message.
     let created = false;
+    let fd: number | undefined;
     try {
-      fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
+      fd = fs.openSync(tmpPath, "wx", 0o600);
       created = true;
+      fs.writeSync(fd, content);
+      fs.closeSync(fd);
+      fd = undefined;
       if (force) {
         fs.renameSync(tmpPath, destPath);
       } else {
@@ -2782,6 +2788,13 @@ export class Commands {
         fs.rmSync(tmpPath, { force: true });
       }
     } catch (e) {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // best effort
+        }
+      }
       if (created) fs.rmSync(tmpPath, { force: true });
       if (
         created &&
@@ -2867,12 +2880,25 @@ export class Commands {
       this.writePrivateFile(dockerfilePath, dockerfileContent, opts.force === true);
     }
 
+    // Remove the Dockerfile this call created, but only while it still holds exactly what we wrote:
+    // if a competing process changed it, we leave their file alone. (Inode identity is unreliable
+    // here — a replacement created right after an unlink can reuse the just-freed inode — so this
+    // compares content.)
+    const removeOurDockerfile = () => {
+      if (!wroteNewDockerfile || dockerfileContent === undefined) return;
+      try {
+        if (fs.readFileSync(dockerfilePath, "utf8") === dockerfileContent) {
+          fs.rmSync(dockerfilePath, { force: true });
+        }
+      } catch {
+        // already gone, or unreadable — nothing of ours to remove
+      }
+    };
+
     // Guarantee the file loads with `startService --from-json`.
     const check = validateServiceSpec(spec, { baseDir: dir });
     if (!check.value) {
-      if (wroteNewDockerfile) {
-        fs.rmSync(dockerfilePath, { force: true });
-      }
+      removeOurDockerfile();
       throw new Error(
         "Internal error: the generated file would not pass startService --from-json validation.\n" +
           formatSpecErrors(opts.outPath, check.errors),
@@ -2886,11 +2912,8 @@ export class Commands {
         opts.force === true,
       );
     } catch (e) {
-      // The JSON could not be published; don't leave a half-saved pair. Remove only a Dockerfile
-      // this call created, leaving any pre-existing or competing file untouched.
-      if (wroteNewDockerfile) {
-        fs.rmSync(dockerfilePath, { force: true });
-      }
+      // The JSON could not be published; don't leave a half-saved pair.
+      removeOurDockerfile();
       throw e;
     }
 

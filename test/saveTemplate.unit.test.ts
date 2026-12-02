@@ -191,4 +191,80 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
     expect(refused).to.contain("already exists");
     expect(fs.readFileSync(out, "utf8")).to.equal("PRE-EXISTING");
   });
+
+  it("does not delete a Dockerfile a competing process swapped in when JSON publish fails", async () => {
+    const out = path.join(tmpDir, "built.service.json");
+    const dockerfile = path.join(tmpDir, "built.service.Dockerfile");
+    // Wrap writePrivateFile: let the Dockerfile write through, then when the JSON is published,
+    // simulate a competing process replacing the Dockerfile (new inode) and the JSON publish
+    // failing. Cleanup must not delete the competing file.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const orig = (commands as any).writePrivateFile.bind(commands);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (commands as any).writePrivateFile = (
+      dest: string,
+      content: string,
+      force: boolean,
+    ) => {
+      if (dest === out) {
+        fs.rmSync(dockerfile, { force: true });
+        fs.writeFileSync(dockerfile, "COMPETING", { mode: 0o600 });
+        throw new Error("simulated JSON publish failure");
+      }
+      return orig(dest, content, force);
+    };
+    let threw = false;
+    try {
+      await commands.saveTemplate({
+        templateId: "built",
+        outPath: out,
+        chainId: 8996,
+      });
+    } catch {
+      threw = true;
+    } finally {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (commands as any).writePrivateFile = orig;
+    }
+    expect(threw).to.equal(true);
+    // The competing Dockerfile (different inode) must survive — cleanup only removes our own file.
+    expect(fs.existsSync(dockerfile)).to.equal(true);
+    expect(fs.readFileSync(dockerfile, "utf8")).to.equal("COMPETING");
+  });
+
+  it("removes the partial temp and preserves the destination when the write fails mid-way", async () => {
+    const out = path.join(tmpDir, "web.service.json");
+    fs.writeFileSync(out, "PRE-EXISTING", { mode: 0o600 });
+    const origWriteSync = fs.writeSync;
+    // Simulate a mid-write failure (e.g. ENOSPC) AFTER the temp file was exclusively created.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (fs as any).writeSync = () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const err: any = new Error("ENOSPC: no space left on device");
+      err.code = "ENOSPC";
+      throw err;
+    };
+    let threw = false;
+    try {
+      await commands.saveTemplate({
+        templateId: "web",
+        outPath: out,
+        chainId: 8996,
+        force: true,
+      });
+    } catch {
+      threw = true;
+    } finally {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (fs as any).writeSync = origWriteSync;
+    }
+    expect(threw).to.equal(true);
+    // The pre-existing destination is untouched (the publish never ran).
+    expect(fs.readFileSync(out, "utf8")).to.equal("PRE-EXISTING");
+    // No partial temp file is left behind.
+    const leftovers = fs
+      .readdirSync(tmpDir)
+      .filter((f) => f.includes(".tmp-"));
+    expect(leftovers).to.deep.equal([]);
+  });
 });

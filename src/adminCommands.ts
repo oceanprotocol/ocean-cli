@@ -538,10 +538,27 @@ export async function getNodeConfig(
   );
   const pretty = JSON.stringify(config, null, 2);
   if (opts.file) {
-    // 0600: the node masks its privateKey, but the rest of the config may hold
-    // other secrets (RPC API keys, DB/typesense credentials). Don't leave it
-    // world-readable on a multi-user host. (mode only applies on creation.)
-    fs.writeFileSync(opts.file, pretty, { mode: 0o600 });
+    // The node masks its privateKey, but the rest of the config may hold other
+    // secrets (RPC API keys, DB/typesense credentials). `mode` on writeFileSync
+    // only applies when the file is *created*, so writing over an existing
+    // world-readable destination would leak them. Write to a fresh 0600 temp
+    // file in the same directory and atomically rename it into place, so the
+    // secrets are never readable by other users and a partial write never
+    // clobbers the destination.
+    const dir = path.dirname(opts.file);
+    const tmp = path.join(dir, `.${path.basename(opts.file)}.${process.pid}.tmp`);
+    try {
+      fs.writeFileSync(tmp, pretty, { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600); // belt-and-braces: enforce perms despite umask
+      fs.renameSync(tmp, opts.file);
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* nothing to clean up */
+      }
+      throw e;
+    }
     console.log(chalk.green(`Config saved to ${opts.file}`));
   } else {
     console.log(pretty);
@@ -644,12 +661,15 @@ export async function setNodeConfig(
   const lines = [
     "The node shallow-merges top-level keys. These keys will be REPLACED as a whole:",
   ];
+  // Keys whose values routinely carry secrets: `keys` holds the node's private
+  // key (a rotation patch contains it in cleartext), and `supportedNetworks`
+  // holds RPC URLs that often embed API keys. Printing either to stdout would
+  // leak it to the terminal, scrollback and CI logs, so the preview only names
+  // the key — regardless of --accept or whether the user then declines.
+  const SENSITIVE_PREVIEW_KEYS = new Set(["keys", "supportedNetworks"]);
   for (const key of Object.keys(patch)) {
-    // Never render the value of `keys` (it holds the node's private key, which
-    // a real rotation patch contains in cleartext — printing it would leak it
-    // to stdout, scrollback and CI logs).
-    if (key === "keys") {
-      lines.push(`  keys: <redacted> -> <redacted>`);
+    if (SENSITIVE_PREVIEW_KEYS.has(key)) {
+      lines.push(`  ${key}: <redacted> -> <redacted>`);
       continue;
     }
     lines.push(
@@ -808,7 +828,11 @@ export async function indexer(
   if (act !== "start" && act !== "stop") {
     throw new Error('Action must be "start" or "stop"');
   }
-  const id = chainId ? parsePositiveInt(chainId, "chainId") : undefined;
+  // Only an omitted chainId means "all chains". Any explicitly-supplied value
+  // (including an empty string) is validated, so a bad value is rejected rather
+  // than silently widening the scope to every chain.
+  const id =
+    chainId === undefined ? undefined : parsePositiveInt(chainId, "chainId");
 
   const status = await assertLikelyAdmin(nodeUrl, signer);
   if (id !== undefined) requireNodeChain(status, id);

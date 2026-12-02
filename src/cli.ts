@@ -2704,7 +2704,10 @@ export async function createCLI() {
     .option("--module <name>", "Filter by module name")
     .option("--level <level>", "Filter by log level")
     .option("--page <n>", "1-based page number")
-    .option("--all", "Fetch every page (cannot be combined with --page)")
+    .option(
+      "--all",
+      "Fetch every page (cannot be combined with --page). Capped at 100 pages even if the last page is full, so a very large export may be partial.",
+    )
     .action(async (output, last, from, to, maxLogs, options) => {
       const { signer } = await initializeSigner();
       await admin.downloadNodeLogs(getCurrentNodeUrl(), signer, {
@@ -2788,7 +2791,7 @@ export async function createCLI() {
       toBoolean,
     )
     .option(
-      "--accept [boolean]",
+      "--accept <boolean>",
       "Skip the confirmation prompt (true/false)",
       toBoolean,
     )
@@ -2806,7 +2809,7 @@ export async function createCLI() {
     .command("stopNode")
     .description("Admin: stop the node process")
     .option(
-      "--accept [boolean]",
+      "--accept <boolean>",
       "Skip the confirmation prompt (true/false)",
       toBoolean,
     )
@@ -2823,7 +2826,7 @@ export async function createCLI() {
     .argument("[jobId]", "Job id as <clusterHash>-<jobId>")
     .option("-j, --job <jobId>", "Job id as <clusterHash>-<jobId>")
     .option(
-      "--accept [boolean]",
+      "--accept <boolean>",
       "Skip the confirmation prompt (true/false)",
       toBoolean,
     )
@@ -2858,7 +2861,7 @@ export async function createCLI() {
     .option("-c, --chainId <chainId>", "Chain id to reindex")
     .option("-b, --block <block>", "Block to reindex from")
     .option(
-      "--accept [boolean]",
+      "--accept <boolean>",
       "Skip the confirmation prompt (true/false)",
       toBoolean,
     )
@@ -2879,7 +2882,7 @@ export async function createCLI() {
     .option("-a, --action <start|stop>", "start or stop")
     .option("-c, --chainId <chainId>", "Chain id (omit = all chains)")
     .option(
-      "--accept [boolean]",
+      "--accept <boolean>",
       "Skip the confirmation prompt (true/false)",
       toBoolean,
     )
@@ -2887,7 +2890,10 @@ export async function createCLI() {
       const { signer } = await initializeSigner();
       await admin.indexer(getCurrentNodeUrl(), signer, {
         action: options.action || action,
-        chainId: options.chainId || chainId,
+        // Nullish so an explicitly-supplied empty chainId is preserved and
+        // validated (rejected) rather than silently meaning "all chains"; an
+        // omitted option still falls back to the positional (undefined = all).
+        chainId: options.chainId ?? chainId,
         accept: options.accept,
       });
     });
@@ -2904,7 +2910,7 @@ export async function createCLI() {
     .option("--to <address>", "Destination address")
     .option("-a, --amount <amount>", "Amount in human units")
     .option(
-      "--accept [boolean]",
+      "--accept <boolean>",
       "Skip the confirmation prompt (true/false)",
       toBoolean,
     )
@@ -2914,7 +2920,10 @@ export async function createCLI() {
         chainId: options.chainId || chainId,
         token: options.token || token,
         to: options.to || destination,
-        amount: options.amount || amount,
+        // Nullish (not ||) so an explicitly-supplied empty amount is preserved
+        // and rejected by the validator, instead of silently sweeping the whole
+        // balance; an omitted option still falls back to the positional.
+        amount: options.amount ?? amount,
         accept: options.accept,
       });
     });

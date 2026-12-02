@@ -148,11 +148,12 @@ describe("Ocean CLI Admin commands (zz, needs Barge)", function () {
     } catch (error: any) {
       // No / low native balance on the node wallet is not a CLI failure — skip
       // rather than fail (which, under mocha `bail`, would abort the suite).
+      // Match only a node insufficient-funds error; a bare "balance" substring
+      // would also swallow balance-lookup RPC errors, which are real failures.
       const stderr = (error.stderr || "").toLowerCase();
       if (
         stderr.includes("amount too high") ||
-        stderr.includes("insufficient") ||
-        stderr.includes("balance")
+        stderr.includes("insufficient")
       ) {
         this.skip();
       } else {

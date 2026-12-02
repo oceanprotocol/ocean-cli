@@ -53,8 +53,10 @@ import {
 import {
   loadComputeSpec,
   loadServiceSpec,
+  parseServiceMetadata,
   ComputeFileInputs,
   ServiceFileInputs,
+  ServiceMetadata,
 } from "./jobSpec.js";
 import {
   initConfig,
@@ -289,6 +291,7 @@ const HELP_GROUPS: HelpGroup[] = [
       "listBuckets",
       "listFilesInBucket",
       "getFileObject",
+      "downloadBucketFile",
       "deleteFile",
     ],
   },
@@ -2750,6 +2753,10 @@ export async function createCLI() {
       "Path to JSON file with container env vars",
     )
     .option(
+      "--metadata <json>",
+      'Owner labels stored on the service, flat JSON object of string/number/boolean (max 1 KB), e.g. \'{"appType":"template","appId":"my-template"}\'',
+    )
+    .option(
       "--accept [boolean]",
       "Auto-confirm payment (true/false)",
       toBoolean,
@@ -2855,7 +2862,10 @@ export async function createCLI() {
       let cmd: string[] | undefined;
       let entrypoint: string[] | undefined;
       let subsidyProviders: string[] | undefined;
+      let metadata: ServiceMetadata | undefined;
       try {
+        if (options.metadata !== undefined)
+          metadata = parseServiceMetadata("--metadata", options.metadata);
         if (options.ports) ports = parsePorts(options.ports);
         if (options.cmd) cmd = parseJsonStringArray("--cmd", options.cmd);
         if (options.entrypoint)
@@ -2906,6 +2916,7 @@ export async function createCLI() {
         resources: options.resources ?? file?.resources,
         userDataInline: options.userData ?? file?.userDataInline,
         userDataFilePath: options.userDataFile ?? file?.userDataFilePath,
+        metadata: metadata ?? file?.metadata,
         accept: options.accept ?? file?.accept,
         wait: waitFromCli ? options.wait : (file?.wait ?? options.wait),
         timeout: options.timeout ?? file?.timeout,
@@ -3130,6 +3141,10 @@ export async function createCLI() {
       "RESPEC: extra build files as a JSON object { path: contents } (#2119)",
     )
     .option(
+      "--metadata <json>",
+      "REPLACE the service's owner labels (flat JSON object, max 1 KB); omit to keep them. Does not force RESPEC",
+    )
+    .option(
       "--wait [boolean]",
       "Poll until Running (default true)",
       toBoolean,
@@ -3193,6 +3208,11 @@ export async function createCLI() {
           }
           params.additionalDockerFiles = parsed;
         }
+        if (options.metadata !== undefined)
+          params.metadata = parseServiceMetadata(
+            "--metadata",
+            options.metadata,
+          );
       } catch (e) {
         console.error(chalk.red((e as Error).message));
         return;
@@ -3712,6 +3732,26 @@ export async function createCLI() {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
       await commands.deleteFile([null, bucketId, fileName]);
+    });
+
+  program
+    .command("downloadBucketFile")
+    .alias("downloadFromBucket")
+    .description("Download a file from a persistent-storage bucket to disk")
+    .argument("<bucketId>", "Bucket id")
+    .argument("<fileName>", "File name")
+    .argument("[destPath]", "Destination directory (default: current dir)")
+    .argument("[offset]", "Byte offset to resume from (default: 0)")
+    .action(async (bucketId, fileName, destPath, offset) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.downloadBucketFile([
+        null,
+        bucketId,
+        fileName,
+        destPath,
+        offset,
+      ]);
     });
 
   program

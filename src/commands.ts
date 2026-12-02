@@ -2767,8 +2767,14 @@ export class Commands {
     const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.floor(
       Math.random() * 1e9,
     )}`;
-    fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
+    // `created` gates cleanup to the temp file THIS call made (via exclusive `wx`), so a failure
+    // never deletes a pre-existing file at tmpPath. It also tells apart an EEXIST on the temp
+    // create (not yet created) from one on the destination publish (created), so only the latter
+    // becomes the "destination already exists" message.
+    let created = false;
     try {
+      fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
+      created = true;
       if (force) {
         fs.renameSync(tmpPath, destPath);
       } else {
@@ -2776,8 +2782,9 @@ export class Commands {
         fs.rmSync(tmpPath, { force: true });
       }
     } catch (e) {
-      fs.rmSync(tmpPath, { force: true });
+      if (created) fs.rmSync(tmpPath, { force: true });
       if (
+        created &&
         !force &&
         (e as NodeJS.ErrnoException).code === "EEXIST"
       ) {
@@ -2850,6 +2857,11 @@ export class Commands {
       }
     }
 
+    // Only a Dockerfile THIS call newly created may be cleaned up on a later failure — never a
+    // pre-existing one (an overwrite the user asked for with --force) or one a competing process
+    // owns. With force=false the earlier no-replace guard guarantees it did not exist.
+    const wroteNewDockerfile =
+      dockerfileContent !== undefined && !fs.existsSync(dockerfilePath);
     if (dockerfileContent !== undefined) {
       // The Dockerfile must be on disk for validateServiceSpec to accept the relative path below.
       this.writePrivateFile(dockerfilePath, dockerfileContent, opts.force === true);
@@ -2858,7 +2870,7 @@ export class Commands {
     // Guarantee the file loads with `startService --from-json`.
     const check = validateServiceSpec(spec, { baseDir: dir });
     if (!check.value) {
-      if (dockerfileContent !== undefined) {
+      if (wroteNewDockerfile) {
         fs.rmSync(dockerfilePath, { force: true });
       }
       throw new Error(
@@ -2867,11 +2879,20 @@ export class Commands {
       );
     }
 
-    this.writePrivateFile(
-      opts.outPath,
-      JSON.stringify(spec, null, 2) + "\n",
-      opts.force === true,
-    );
+    try {
+      this.writePrivateFile(
+        opts.outPath,
+        JSON.stringify(spec, null, 2) + "\n",
+        opts.force === true,
+      );
+    } catch (e) {
+      // The JSON could not be published; don't leave a half-saved pair. Remove only a Dockerfile
+      // this call created, leaving any pre-existing or competing file untouched.
+      if (wroteNewDockerfile) {
+        fs.rmSync(dockerfilePath, { force: true });
+      }
+      throw e;
+    }
 
     console.log(
       chalk.green(

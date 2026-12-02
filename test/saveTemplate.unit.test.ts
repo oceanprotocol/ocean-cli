@@ -232,6 +232,49 @@ describe("Commands.saveTemplate (offline, stubbed node)", function () {
     expect(fs.readFileSync(dockerfile, "utf8")).to.equal("COMPETING");
   });
 
+  it("does not delete an identical competing Dockerfile when JSON publish fails", async () => {
+    const out = path.join(tmpDir, "built.service.json");
+    const dockerfile = path.join(tmpDir, "built.service.Dockerfile");
+    // Simulate a competing export of the SAME template that already placed an *identical* Dockerfile
+    // at the final path and won the JSON — content comparison cannot tell it apart from ours.
+    fs.writeFileSync(dockerfile, "FROM alpine\n", { mode: 0o600 });
+    // Force THIS export's JSON publish to fail.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const orig = (commands as any).writePrivateFile.bind(commands);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (commands as any).writePrivateFile = (
+      dest: string,
+      content: string,
+      force: boolean,
+    ) => {
+      if (dest === out) throw new Error("simulated JSON publish failure");
+      return orig(dest, content, force);
+    };
+    let threw = false;
+    try {
+      await commands.saveTemplate({
+        templateId: "built",
+        outPath: out,
+        chainId: 8996,
+        force: true,
+      });
+    } catch {
+      threw = true;
+    } finally {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (commands as any).writePrivateFile = orig;
+    }
+    expect(threw).to.equal(true);
+    // The competing export's identical Dockerfile must survive — it was never ours to remove.
+    expect(fs.existsSync(dockerfile)).to.equal(true);
+    expect(fs.readFileSync(dockerfile, "utf8")).to.equal("FROM alpine\n");
+    // And no staging leftover from this export.
+    const leftovers = fs
+      .readdirSync(tmpDir)
+      .filter((f) => f.includes(".staging-"));
+    expect(leftovers).to.deep.equal([]);
+  });
+
   it("removes the partial temp and preserves the destination when the write fails mid-way", async () => {
     const out = path.join(tmpDir, "web.service.json");
     fs.writeFileSync(out, "PRE-EXISTING", { mode: 0o600 });

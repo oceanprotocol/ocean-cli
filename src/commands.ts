@@ -2870,41 +2870,38 @@ export class Commands {
       }
     }
 
-    // Only a Dockerfile THIS call newly created may be cleaned up on a later failure — never a
-    // pre-existing one (an overwrite the user asked for with --force) or one a competing process
-    // owns. With force=false the earlier no-replace guard guarantees it did not exist.
-    const wroteNewDockerfile =
-      dockerfileContent !== undefined && !fs.existsSync(dockerfilePath);
+    // Stage the Dockerfile under a UNIQUE name rather than its shared final path, and place it at
+    // the final name only after the JSON is published. That way, if the JSON cannot be published,
+    // cleanup only ever removes THIS call's own staging file — never a Dockerfile a competing
+    // export placed at the final path, even one whose content is identical to ours. (Path- and
+    // content-based cleanup of the shared final file cannot establish ownership between two
+    // concurrent exports of the same template.)
+    let dockerfileStaging: string | undefined;
     if (dockerfileContent !== undefined) {
-      // The Dockerfile must be on disk for validateServiceSpec to accept the relative path below.
-      this.writePrivateFile(dockerfilePath, dockerfileContent, opts.force === true);
+      dockerfileStaging = `${dockerfilePath}.staging-${process.pid}-${Date.now()}-${Math.floor(
+        Math.random() * 1e9,
+      )}`;
+      // The unique name cannot collide, so publishing it as a replace is safe.
+      this.writePrivateFile(dockerfileStaging, dockerfileContent, true);
     }
 
-    // Remove the Dockerfile this call created, but only while it still holds exactly what we wrote:
-    // if a competing process changed it, we leave their file alone. (Inode identity is unreliable
-    // here — a replacement created right after an unlink can reuse the just-freed inode — so this
-    // compares content.)
-    const removeOurDockerfile = () => {
-      if (!wroteNewDockerfile || dockerfileContent === undefined) return;
-      try {
-        if (fs.readFileSync(dockerfilePath, "utf8") === dockerfileContent) {
-          fs.rmSync(dockerfilePath, { force: true });
-        }
-      } catch {
-        // already gone, or unreadable — nothing of ours to remove
-      }
-    };
-
-    // Guarantee the file loads with `startService --from-json`.
-    const check = validateServiceSpec(spec, { baseDir: dir });
+    // Validate against the staged Dockerfile (same bytes, temp name), so no file needs to sit at
+    // the final path yet.
+    const validationSpec =
+      dockerfileStaging !== undefined
+        ? { ...spec, dockerfile: `./${path.basename(dockerfileStaging)}` }
+        : spec;
+    const check = validateServiceSpec(validationSpec, { baseDir: dir });
     if (!check.value) {
-      removeOurDockerfile();
+      if (dockerfileStaging) fs.rmSync(dockerfileStaging, { force: true });
       throw new Error(
         "Internal error: the generated file would not pass startService --from-json validation.\n" +
           formatSpecErrors(opts.outPath, check.errors),
       );
     }
 
+    // Publish the JSON first. On failure, only our unique staging file is removed; the shared
+    // Dockerfile path is never touched here.
     try {
       this.writePrivateFile(
         opts.outPath,
@@ -2912,9 +2909,28 @@ export class Commands {
         opts.force === true,
       );
     } catch (e) {
-      // The JSON could not be published; don't leave a half-saved pair.
-      removeOurDockerfile();
+      if (dockerfileStaging) fs.rmSync(dockerfileStaging, { force: true });
       throw e;
+    }
+
+    // The JSON is published; now place the Dockerfile at its final (shared) name.
+    if (dockerfileStaging !== undefined) {
+      try {
+        if (opts.force === true) {
+          fs.renameSync(dockerfileStaging, dockerfilePath);
+        } else {
+          fs.linkSync(dockerfileStaging, dockerfilePath);
+          fs.rmSync(dockerfileStaging, { force: true });
+        }
+      } catch (e) {
+        fs.rmSync(dockerfileStaging, { force: true });
+        // A concurrent export of the SAME template may have already placed an identical Dockerfile
+        // here; our just-published JSON resolves against it, so EEXIST is acceptable. Anything else
+        // is a real failure.
+        if (!(opts.force !== true && (e as NodeJS.ErrnoException).code === "EEXIST")) {
+          throw e;
+        }
+      }
     }
 
     console.log(

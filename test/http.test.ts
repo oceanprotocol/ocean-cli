@@ -14,9 +14,14 @@ describe("Ocean Node status (via getNodeStatus)", function () {
   this.timeout(30_000);
 
   it("should return the full node status object", async () => {
+    // `publicKey`/`supportedStorage`/`uptime`/`platform`/`codeHash` are only
+    // in the *detailed* status; lib v11 folded the old `getNodeDetailedStatus`
+    // into `getNodeStatus(uri, signal, detailed=true)`, so request it with the
+    // 3rd arg or the 2-arg brief reply omits those fields.
     const status = await ProviderInstance.getNodeStatus(
       NODE_HTTP,
       AbortSignal.timeout(15_000),
+      true,
     );
 
     expect(status, `node ${NODE_HTTP} should be reachable`).to.not.be.null;

@@ -12,6 +12,7 @@ import {
   isP2pUri,
   ServiceStatusNumber,
   ServiceRestartParams,
+  ServicePortRequest,
 } from "@oceanprotocol/lib";
 import {
   parseComputeInput,
@@ -428,19 +429,71 @@ function parseJsonStringArray(name: string, value: string): string[] {
   return parsed as string[];
 }
 
-// Parse a comma-separated port list, validating each is an integer 1-65535.
-function parsePorts(value: string): number[] {
-  return value
+// Validate a single port token is an integer 1-65535, or throw. The `^\d+$`
+// guard means Number() always yields a non-negative integer, so only the range
+// needs checking (a huge digit string coerces to a finite number > 65535).
+function toPortNumber(raw: string, label: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${label} "${raw}" (must be an integer 1-65535)`);
+  }
+  const n = Number(trimmed);
+  if (n < 1 || n > 65535) {
+    throw new Error(`Invalid ${label} "${raw}" (must be an integer 1-65535)`);
+  }
+  return n;
+}
+
+// Parse a comma-separated list of `container[:host]` port tokens into the
+// ServicePortRequest[] the node consumes. A bare `8888` auto-allocates the host
+// port (legacy behaviour); `8080:30010` pins host port 30010. Note the order is
+// container:host — the reverse of Docker's `-p host:container` — to match the
+// ServicePortRequest field order (containerPort is the required side).
+// Throws with a clear message for the action to surface. Exported for unit tests.
+export function parseServicePorts(value: string): ServicePortRequest[] {
+  const out: ServicePortRequest[] = [];
+  const seenContainer = new Set<number>();
+  const seenHost = new Set<number>();
+  for (const token of value
     .split(",")
     .map((p) => p.trim())
-    .filter(Boolean)
-    .map((p) => {
-      const n = parseInt(p, 10);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) {
-        throw new Error(`Invalid port "${p}" (must be an integer 1-65535)`);
+    .filter(Boolean)) {
+    const parts = token.split(":");
+    if (parts.length > 2) {
+      throw new Error(
+        `Invalid port "${token}" (expected container or container:hostPort)`,
+      );
+    }
+    const containerPort = toPortNumber(parts[0], "container port");
+    if (seenContainer.has(containerPort)) {
+      throw new Error(`Duplicate container port ${containerPort}`);
+    }
+    seenContainer.add(containerPort);
+    if (parts.length === 2) {
+      const hostPort = toPortNumber(parts[1], "host port");
+      // Two container ports pinned to the same host port can never both bind;
+      // the node rejects it, but catch it here for an immediate, clear error.
+      if (seenHost.has(hostPort)) {
+        throw new Error(`Duplicate host port ${hostPort}`);
       }
-      return n;
-    });
+      seenHost.add(hostPort);
+      out.push({ containerPort, hostPort });
+    } else {
+      out.push({ containerPort });
+    }
+  }
+  return out;
+}
+
+// Like parseServicePorts, but an empty string or `none` (case-insensitive) yields
+// an explicit empty array — the "replace with no ports" signal restartService
+// forwards to the node, distinct from omitting the flag (keep current ports).
+export function parseServicePortsAllowEmpty(
+  value: string,
+): ServicePortRequest[] {
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.toLowerCase() === "none") return [];
+  return parseServicePorts(value);
 }
 
 const FROM_JSON_DESCRIPTION =
@@ -1019,7 +1072,10 @@ export async function createCLI() {
     .description(
       "Show subsidy limits / remaining credit for a token from the node's subsidy providers",
     )
-    .argument("[token]", "Token address to report limits/credit for (or use --token)")
+    .argument(
+      "[token]",
+      "Token address to report limits/credit for (or use --token)",
+    )
     .option("-t, --token <token>", "Token address to report limits/credit for")
     .option(
       "--chainId <chainId>",
@@ -2024,7 +2080,9 @@ export async function createCLI() {
     .action(async (did, options) => {
       const assetDid = options.did || did;
       if (!assetDid) {
-        throw new Error("A DID is required. Pass it positionally or with --did.");
+        throw new Error(
+          "A DID is required. Pass it positionally or with --did.",
+        );
       }
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
@@ -2107,7 +2165,9 @@ export async function createCLI() {
       const destFolder = options.folder || folder || ".";
       const svcId = options.service || serviceId;
       if (!assetDid) {
-        throw new Error("A DID is required. Pass it positionally or with --did.");
+        throw new Error(
+          "A DID is required. Pass it positionally or with --did.",
+        );
       }
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
@@ -2378,7 +2438,11 @@ export async function createCLI() {
           lockUnits,
         );
         const toAmount = (units: bigint) =>
-          unitsToAmount(paymentSigner, initResp.payment.token, units.toString());
+          unitsToAmount(
+            paymentSigner,
+            initResp.payment.token,
+            units.toString(),
+          );
         const youPay = await toAmount(lockUnits - prefundedUnits);
         console.log(chalk.yellow(`  total job cost: ${amount}`));
         if (prefundedUnits > 0n) {
@@ -2621,8 +2685,14 @@ export async function createCLI() {
   program
     .command("stopCompute")
     .description("Stops a compute job")
-    .argument("[jobId]", "Job ID (a leading dataset DID is accepted but ignored)")
-    .argument("[legacyArg1]", "Ignored (legacy dataset DID / agreement positional)")
+    .argument(
+      "[jobId]",
+      "Job ID (a leading dataset DID is accepted but ignored)",
+    )
+    .argument(
+      "[legacyArg1]",
+      "Ignored (legacy dataset DID / agreement positional)",
+    )
     .argument("[legacyArg2]", "Ignored (legacy agreement positional)")
     .option("-j, --job <jobId>", "Job ID")
     .action(async (pos1, pos2, pos3, options) => {
@@ -2641,8 +2711,14 @@ export async function createCLI() {
   program
     .command("getJobStatus")
     .description("Displays the compute job status")
-    .argument("[jobId]", "Job ID (a leading dataset DID is accepted but ignored)")
-    .argument("[legacyArg1]", "Ignored (legacy dataset DID / agreement positional)")
+    .argument(
+      "[jobId]",
+      "Job ID (a leading dataset DID is accepted but ignored)",
+    )
+    .argument(
+      "[legacyArg1]",
+      "Ignored (legacy dataset DID / agreement positional)",
+    )
     .argument("[legacyArg2]", "Ignored (legacy agreement positional)")
     .option("-j, --job <jobId>", "Job ID")
     .action(async (pos1, pos2, pos3, options) => {
@@ -2738,7 +2814,8 @@ export async function createCLI() {
     .option("--entrypoint <json>", "Docker ENTRYPOINT override as JSON array")
     .option(
       "-p, --ports <ports>",
-      "Comma-separated container ports to expose, e.g. 8888,8080",
+      "Ports to expose as container[:hostPort], comma-separated, e.g. 8888,8080:30010 " +
+        "(hostPort pins; omit it to auto-allocate; note order is container:host)",
     )
     .option(
       "-r, --resources <resources>",
@@ -2858,7 +2935,7 @@ export async function createCLI() {
         return;
       }
 
-      let ports: number[] | undefined;
+      let ports: ServicePortRequest[] | undefined;
       let cmd: string[] | undefined;
       let entrypoint: string[] | undefined;
       let subsidyProviders: string[] | undefined;
@@ -2866,7 +2943,7 @@ export async function createCLI() {
       try {
         if (options.metadata !== undefined)
           metadata = parseServiceMetadata("--metadata", options.metadata);
-        if (options.ports) ports = parsePorts(options.ports);
+        if (options.ports) ports = parseServicePorts(options.ports);
         if (options.cmd) cmd = parseJsonStringArray("--cmd", options.cmd);
         if (options.entrypoint)
           entrypoint = parseJsonStringArray("--entrypoint", options.entrypoint);
@@ -3104,7 +3181,8 @@ export async function createCLI() {
   program
     .command("restartService")
     .description(
-      "Restarts a running service (same ports & expiry; no extra charge). " +
+      "Restarts a running service (same expiry, no extra charge; ports are kept " +
+        "unless --ports is given). " +
         "With no container-spec flags the container bounces unchanged (REUSE); " +
         "supplying any image-spec flag (--image/--tag/--checksum/--dockerfile/" +
         "--additional-docker-files) rebuilds it on the new spec (RESPEC, #2119)",
@@ -3139,6 +3217,11 @@ export async function createCLI() {
     .option(
       "--additional-docker-files <json>",
       "RESPEC: extra build files as a JSON object { path: contents } (#2119)",
+    )
+    .option(
+      "-p, --ports <ports>",
+      "REPLACE exposed ports as container[:hostPort], comma-separated; " +
+        "'' or 'none' clears all ports; omit to keep current",
     )
     .option(
       "--metadata <json>",
@@ -3208,6 +3291,11 @@ export async function createCLI() {
           }
           params.additionalDockerFiles = parsed;
         }
+        // Omitting --ports keeps the service's current ports; an explicit value
+        // (incl. ''/none -> []) is forwarded as a replacement. exposedPorts is
+        // never sent on restart (the SDK drops it anyway).
+        if (options.ports !== undefined)
+          params.ports = parseServicePortsAllowEmpty(options.ports);
         if (options.metadata !== undefined)
           params.metadata = parseServiceMetadata(
             "--metadata",

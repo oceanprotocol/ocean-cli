@@ -14,6 +14,7 @@ import {
   isOrderable,
   computeJobChainIds,
   summarizeComputeEnvFees,
+  summarizeServiceOnDemand,
   prefundedLockUnits,
   resolveSubsidyProviderAddresses,
   mergeSavedSubsidyProviders,
@@ -59,6 +60,7 @@ import {
   ComputeSearchDimensionResult,
   ServiceJob,
   ServiceJobListed,
+  ServicePortRequest,
   ServiceRestartParams,
   ServiceStartParams,
   ServiceStatusNumber,
@@ -95,6 +97,7 @@ import {
   quoteServicePayerShare,
   fundServiceEscrow,
   pollServiceStatus,
+  preflightServicePorts,
   printServiceJob,
   formatExpiry,
   statusLabel,
@@ -1953,6 +1956,10 @@ export class Commands {
     console.log(chalk.yellow("--- Payment options per environment ---"));
     for (const env of computeEnvs) {
       console.log(summarizeComputeEnvFees(env));
+      // Service-on-Demand host-port discovery (nodeHost / range / used / max),
+      // printed only for envs whose daemon advertises it.
+      const sod = summarizeServiceOnDemand(env);
+      if (sod) console.log(sod);
     }
 
     console.log("Existing compute environments: ", JSON.stringify(computeEnvs));
@@ -2298,7 +2305,7 @@ export class Commands {
     additionalDockerFiles?: Record<string, string>;
     cmd?: string[];
     entrypoint?: string[];
-    ports?: number[];
+    ports?: ServicePortRequest[];
     resources?: string;
     userDataInline?: string;
     userDataFilePath?: string;
@@ -2342,6 +2349,7 @@ export class Commands {
       let dockerfile: string | undefined;
       let additionalDockerFiles: Record<string, string> | undefined;
       let exposedPorts: number[] | undefined;
+      let ports: ServicePortRequest[] | undefined;
       let dockerCmd: string[] | undefined;
       let dockerEntrypoint: string[] | undefined;
 
@@ -2438,7 +2446,30 @@ export class Commands {
         return;
       }
 
-      if (opts.ports) exposedPorts = opts.ports;
+      // When the caller supplies ports, carry the rich ServicePortRequest[] and
+      // ALSO derive the legacy exposedPorts list. Sending both is safe — a node
+      // with the feature lets `ports` supersede `exposedPorts`, and an older node
+      // ignores `ports` and still honours `exposedPorts`. With no caller ports the
+      // template-derived exposedPorts (set above) is left intact and `ports` stays
+      // undefined, so the behaviour is purely additive.
+      if (opts.ports?.length) {
+        ports = opts.ports;
+        exposedPorts = opts.ports.map((p) => p.containerPort);
+
+        // Pre-flight the pins against the env's Service-on-Demand discovery BEFORE
+        // we deposit escrow / spend gas. The node is still authoritative, but an
+        // out-of-range / taken / over-limit pin is caught here instead of only
+        // after funding, when the start handler would 400.
+        const portProblems = preflightServicePorts(ports, env.serviceOnDemand);
+        if (portProblems.length > 0) {
+          console.error(chalk.red("Cannot pin the requested host port(s):"));
+          for (const m of portProblems) console.error(chalk.red(`  - ${m}`));
+          console.error(
+            "Discover free host ports with: npm run cli getComputeEnvironments",
+          );
+          return;
+        }
+      }
       if (opts.cmd) dockerCmd = opts.cmd;
       if (opts.entrypoint) dockerEntrypoint = opts.entrypoint;
 
@@ -2585,6 +2616,7 @@ export class Commands {
         dockerCmd,
         dockerEntrypoint,
         exposedPorts,
+        ports,
         resources,
         duration: opts.duration,
         userData, // plain object; ocean.js encrypts it to the node

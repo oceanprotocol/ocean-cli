@@ -745,6 +745,38 @@ export function summarizeComputeEnvFees(env: {
 }
 
 /**
+ * A one-line summary of an env's Service-on-Demand host-port discovery, or `null`
+ * when the env advertises none (older nodes / daemons without the feature). Lets a
+ * user pick a free host port to pin (any value in `range` not in `in use`) without
+ * reading raw JSON. Pure and structurally typed so it stays unit-testable and
+ * decoupled from the lib type, matching summarizeComputeEnvFees.
+ */
+export function summarizeServiceOnDemand(env: {
+  serviceOnDemand?: {
+    nodeHost?: string;
+    hostPortRange?: [number, number];
+    usedHostPorts?: number[];
+    maxPortsPerService?: number;
+  };
+}): string | null {
+  const sod = env?.serviceOnDemand;
+  if (!sod) return null;
+  const [start, end] = sod.hostPortRange ?? [];
+  const range =
+    typeof start === "number" && typeof end === "number"
+      ? `${start}-${end}`
+      : "n/a";
+  const used =
+    Array.isArray(sod.usedHostPorts) && sod.usedHostPorts.length > 0
+      ? sod.usedHostPorts.join(",")
+      : "none";
+  return (
+    `  host ports: ${sod.nodeHost ?? "n/a"}  range ${range}  ` +
+    `maxPerService ${sod.maxPortsPerService ?? "n/a"}  in use: ${used}`
+  );
+}
+
+/**
  * Parse the `--subsidyProviders` CLI value into the tri-state the Ocean Node expects
  * (ocean-node #1485, ocean.js #2160):
  *   - flag omitted          -> `undefined` (the node uses its configured defaults)

@@ -230,6 +230,8 @@ ocean-cli stopService <serviceId>
 - Image spec: at most one of `--tag`, `--checksum`, `--dockerfile`. Keep the tag out of `--image`, otherwise the node builds an invalid `image:tag:latest`.
 - Containers run with `CapDrop ALL` and cannot bind ports below 1024; listen on a high port such as 8080.
 - `--user-data` is a JSON object of container env vars, encrypted to the node's key. Values are never logged.
+- A `--template <id>` start labels the service for the dashboard automatically (`metadata` `{"appType":"template"|"service","appId":"<id>"}`, the same labels the dashboard stamps on its own launches: `template` for a bundle or curated model, `service` for a bare one), so it shows that exact template instead of a generic "vLLM"/"ComfyUI" row and can be edited/extended there. An `--image` start carries no labels.
+- `--metadata` adds owner labels or overrides the automatic ones (your keys win). They are stored as-is and in clear, so never put secrets in them: a flat JSON object of string/number/boolean values, at most 1024 characters as JSON. On `restartService`, `--metadata` replaces the stored labels; omit it to keep them.
 - `getServiceStatus` shows your services in full; `getServices` lists all owners' services with the image spec stripped and supports `--status`, `--include-all`, `--from`.
 - `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping ports, expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears).
 
@@ -302,6 +304,7 @@ and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subs
 | `resources` | array | no | Same entry rules as `startCompute` |
 | `userData` | object | no | Not together with `userDataFile` |
 | `userDataFile` | string (path) | no | File must exist |
+| `metadata` | object | no | Flat object of string/number/boolean values, at most 1024 characters as JSON |
 | `chainId` | number | no | Integer >= 1 |
 | `subsidyProviders` | array or `"none"` | no | As `startCompute` |
 | `accept` | boolean | no | |
@@ -415,12 +418,12 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `getJobStatus` | | `[jobId]` | `-j, --job` |
 | `downloadJobResults` | | `<jobId> <index> [folder]` | |
 | `getServiceTemplates` | `serviceTemplates` | `[node]` | `-n, --node` |
-| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders`, `-e, --env`, `--from-json` |
+| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--metadata`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders`, `-e, --env`, `--from-json` |
 | `getServiceStatus` | `myServices` | `[serviceId]` | `-s, --service`, `-v, --verbose` |
 | `getServices` | `listServices` | `[node]` | `-n, --node`, `--status`, `--include-all`, `--from`, `-v, --verbose` |
 | `serviceLogs` | `computeServiceLogs` | `[serviceId]` | `-s, --service`, `--since` |
 | `extendService` | | `[serviceId] [additionalDuration] [paymentToken]` | `-s, --service`, `--duration`, `-t, --token`, `--accept`, `--chainId`, `--subsidyProviders` |
-| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--wait`, `--timeout` |
+| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--metadata`, `--wait`, `--timeout` |
 | `stopService` | | `[serviceId]` | `-s, --service` |
 | `mintOcean` | | | `-t, --token`, `--chainId` |
 | `generateAuthToken` | | | |

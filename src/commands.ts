@@ -102,6 +102,11 @@ import {
 } from "./nodeConnection.js";
 import { escrowContractFor } from "./escrowHelpers.js";
 import {
+  serviceMetadataError,
+  serviceStartMetadata,
+  ServiceMetadata,
+} from "./jobSpec.js";
+import {
   ResourceSearchParams,
   ProviderEnvRow,
   buildRows,
@@ -2219,6 +2224,7 @@ export class Commands {
     resources?: string;
     userDataInline?: string;
     userDataFilePath?: string;
+    metadata?: ServiceMetadata;
     accept?: boolean;
     wait?: boolean;
     timeout?: number;
@@ -2291,6 +2297,16 @@ export class Commands {
           );
           return;
         }
+      }
+
+      // A template start labels itself for the dashboard; --metadata adds keys or overrides them.
+      // ocean.js types the public template without kind/service, but the node sends both.
+      const metadata = serviceStartMetadata(template, opts.metadata);
+      const metadataProblem =
+        metadata !== undefined ? serviceMetadataError(metadata) : undefined;
+      if (metadataProblem) {
+        console.error(chalk.red(`Service metadata ${metadataProblem}`));
+        return;
       }
 
       // Explicit flags override template values.
@@ -2497,6 +2513,8 @@ export class Commands {
         payment: { chainId: chainIdNum, token: opts.paymentToken },
         // Tri-state consumer-selected subsidy providers (ocean.js #2160 / #2163).
         subsidyProviders: opts.subsidyProviders,
+        // Owner labels (e.g. the dashboard's appType/appId), stored as-is by the node.
+        ...(metadata !== undefined ? { metadata } : {}),
       };
 
       const jobs = await ProviderInstance.serviceStart(

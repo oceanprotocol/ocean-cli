@@ -803,6 +803,43 @@ export function templatePlanLines(r: ResolvedTemplateStart): string[] {
   ];
 }
 
+// Structured, secret-safe counterpart of templatePlanLines for the JSON envelope.
+// Mirrors the human plan but exposes user variables as KEYS ONLY — never their
+// values, which may be secrets. `out.result` emits this object verbatim, so it is
+// the one place the mask must hold for startTemplate / saveTemplate.
+export interface TemplatePlanData {
+  templateId: string;
+  templateName?: string;
+  image: string;
+  environment: string;
+  chainId: number;
+  paymentToken: string;
+  duration: number;
+  resources: ComputeResourceRequest[];
+  // Keys of the resolved userData only. Values are deliberately omitted.
+  variableKeys: string[];
+  estimatedCost: number;
+  missingRequired: string[];
+  notes: string[];
+}
+
+export function templatePlanData(r: ResolvedTemplateStart): TemplatePlanData {
+  return {
+    templateId: r.template.id,
+    templateName: r.template.name,
+    image: imageRef(r.template),
+    environment: r.env.id,
+    chainId: r.chainId,
+    paymentToken: r.paymentToken,
+    duration: r.duration,
+    resources: r.resources,
+    variableKeys: Object.keys(r.userData),
+    estimatedCost: r.cost,
+    missingRequired: r.missingRequired,
+    notes: r.notes,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // saveTemplate: a `startService --from-json` file
 // ---------------------------------------------------------------------------

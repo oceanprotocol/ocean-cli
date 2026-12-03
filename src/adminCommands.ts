@@ -17,6 +17,7 @@ import { createInterface } from "readline/promises";
 import { Signer, isAddress, ZeroAddress } from "ethers";
 import { ProviderInstance, NodeStatus } from "@oceanprotocol/lib";
 import { validateNode, nodeChainIds } from "./nodeConnection.js";
+import { redactRpcUrl } from "./rpcRegistry.js";
 import { out } from "./output.js";
 import {
   renderNodeStatus,
@@ -45,6 +46,11 @@ export function maskConfigSecrets(value: unknown): unknown {
       }
       return out;
     }
+    // Key-name masking misses credentials embedded in URL *values* (e.g. an RPC URL
+    // under a key like `rpc`: `https://user:pass@host` or `.../v3/<apikey>`). Run every
+    // string through redactRpcUrl — a no-op for non-URLs and credential-free URLs, it
+    // strips userinfo / path / query from any URL that carries a secret.
+    if (typeof v === "string") return redactRpcUrl(v);
     return v;
   };
   return walk(value);
@@ -529,6 +535,7 @@ export async function getNodeConfig(
     ProviderInstance.getNodeConfig(nodeUrl, signer),
   );
   const pretty = JSON.stringify(config, null, 2);
+  const masked = maskConfigSecrets(config);
   if (opts.file) {
     // The node masks its privateKey, but the rest of the config may hold other
     // secrets (RPC API keys, DB/typesense credentials). `mode` on writeFileSync
@@ -565,9 +572,12 @@ export async function getNodeConfig(
     }
     out.info(chalk.green(`Config saved to ${opts.file}`));
   } else {
-    if (!out.isJson()) out.info(renderNodeConfig(config));
+    // Human and JSON share one masking policy: render from the masked config so a
+    // credential the renderer's own regex would miss (e.g. "credential", or a secret
+    // embedded in an RPC URL value) is hidden in both paths. Full config via --file.
+    if (!out.isJson()) out.info(renderNodeConfig(masked));
   }
-  return maskConfigSecrets(config);
+  return masked;
 }
 
 export async function setNodeConfig(
@@ -691,7 +701,9 @@ export async function setNodeConfig(
   );
   out.info(chalk.green("Config updated and reloaded."));
   out.info(`Keys sent: ${Object.keys(patch).join(", ")}`);
-  return merged;
+  // The node may echo merged config back; mask it (same policy as getNodeConfig) so a
+  // credential in the reply can't reach JSON stdout. No-op for a plain ack.
+  return maskConfigSecrets(merged);
 }
 
 export async function stopNode(
@@ -792,10 +804,11 @@ export async function reindexChain(
   const { chainId, block, accept } = opts;
   if (!chainId) throw new Error("A chainId is required.");
   const id = parsePositiveInt(chainId, "chainId");
+  // Only an OMITTED block (undefined) means "reset from the deployment block" — the
+  // documented default. An explicitly-supplied empty/invalid block must be rejected, not
+  // silently treated as a full reset. parsePositiveInt("") throws; "0" stays valid.
   const blockNum =
-    block === undefined || block === ""
-      ? undefined
-      : parsePositiveInt(block, "block", true);
+    block === undefined ? undefined : parsePositiveInt(block, "block", true);
 
   const status = await assertLikelyAdmin(nodeUrl, signer);
   requireNodeChain(status, id);
@@ -891,6 +904,15 @@ export async function collectFees(
 
   if (amount !== undefined && !/^\d+(\.\d+)?$/.test(amount)) {
     throw new Error("Invalid amount");
+  }
+  // Reject an explicit zero amount. A 0-value transfer is never useful, and some
+  // downstream layers treat tokenAmount:"0" as "amount omitted" — which would sweep the
+  // ENTIRE balance instead. To sweep intentionally, omit --amount (that path is previewed
+  // as "ENTIRE BALANCE" and confirmed separately).
+  if (amount !== undefined && Number(amount) === 0) {
+    throw new Error(
+      "Amount is zero. Specify a positive amount, or omit --amount entirely to sweep the whole balance (which is confirmed separately).",
+    );
   }
 
   const status = await assertLikelyAdmin(nodeUrl, signer);

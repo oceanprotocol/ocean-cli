@@ -219,7 +219,13 @@ export async function updateAssetMetadata(
     updatedDdo,
     owner,
   );
-  if (!validateResult) throw new Error("DDO validation failed");
+  // Require the validation hash specifically (not just a truthy reply): it is what
+  // setMetadata consumes below, so a truthy-but-hashless response must not pass a
+  // missing/invalid hash on to the chain.
+  if (!validateResult || !validateResult.hash)
+    throw new Error(
+      "DDO validation failed: the node did not return a validation hash",
+    );
   const ddoInstance = DDOManager.getDDOClass(updatedDdo);
   const { chainId, nftAddress } = ddoInstance.getDDOFields();
   if (encryptDDO) {

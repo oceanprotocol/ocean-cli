@@ -338,11 +338,17 @@ export const out = {
       return state?.error == null;
     }
     const ok = state.error === null;
-    if (state.format === "json") {
-      process.stdout.write(JSON.stringify(buildEnvelope()) + "\n");
+    // Restore the console and reset the scope even if serializing/writing the envelope
+    // throws — otherwise the failed scope stays active and the next begin() would treat a
+    // new command as part of it (retaining its result/error).
+    try {
+      if (state.format === "json") {
+        process.stdout.write(JSON.stringify(buildEnvelope()) + "\n");
+      }
+    } finally {
+      restoreConsole();
+      state = freshState();
     }
-    restoreConsole();
-    state = freshState();
     return ok;
   },
 };

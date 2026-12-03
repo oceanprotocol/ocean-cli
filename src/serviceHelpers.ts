@@ -20,6 +20,7 @@ import {
 } from "@oceanprotocol/lib";
 import { getConfigFor } from "./rpcRegistry.js";
 import { escrowContractFor } from "./escrowHelpers.js";
+import { out, errMsg } from "./output.js";
 
 // ---------------------------------------------------------------------------
 // 4.1 Status labels
@@ -43,6 +44,21 @@ export const SERVICE_STATUS_LABELS: Record<number, string> = {
 
 // Statuses that mean the service failed and will never reach Running.
 export const TERMINAL_FAILURE_STATUSES = [12, 14, 15, 99];
+
+/**
+ * Thrown by pollServiceStatus when the service reaches a terminal FAILED state (as
+ * opposed to a timeout). Carries the terminal job so the caller can surface it as a
+ * failure with data rather than mistaking it for a benign "didn't start in time" wait.
+ */
+export class ServicePollFailure extends Error {
+  constructor(
+    message: string,
+    public readonly job: ServiceJob,
+  ) {
+    super(message);
+    this.name = "ServicePollFailure";
+  }
+}
 
 // Any status the poller should stop on (failure or benign end state).
 export function isTerminal(status: number): boolean {
@@ -256,10 +272,8 @@ export function parseUserData(
       const spec = byKey.get(key);
       if (!spec) {
         // Warn (don't fail) about keys the template does not advertise.
-        console.log(
-          chalk.yellow(
-            `Warning: userData key "${key}" is not listed in the template's userConfigurableEnvVars.`,
-          ),
+        out.warn(
+          `Warning: userData key "${key}" is not listed in the template's userConfigurableEnvVars.`,
         );
         continue;
       }
@@ -346,7 +360,11 @@ export async function quoteServicePayerShare(
       decimals,
     );
   } catch (error) {
-    console.error(chalk.red("Error estimating the escrow amount:"), error);
+    out.fail(
+      "NODE_ERROR",
+      `Error estimating the escrow amount: ${errMsg(error)}`,
+      error,
+    );
     return null;
   }
 }
@@ -365,10 +383,9 @@ export async function fundServiceEscrow(
   try {
     const config = getConfigFor(chainId);
     if (!config?.escrow) {
-      console.error(
-        chalk.red(
-          `Escrow contract address not found for chain ${chainId}. Set ADDRESS_FILE to a deployment for this chain, or use a supported chain.`,
-        ),
+      out.fail(
+        "CHAIN_NOT_CONFIGURED",
+        `Escrow contract address not found for chain ${chainId}. Set ADDRESS_FILE to a deployment for this chain, or use a supported chain.`,
       );
       return false;
     }
@@ -389,8 +406,17 @@ export async function fundServiceEscrow(
     );
 
     if (validation.isValid === false) {
-      console.error(chalk.red(`Escrow check failed: ${validation.message}`));
-      console.error(
+      out.fail(
+        "INSUFFICIENT_FUNDS",
+        `Escrow check failed: ${validation.message}`,
+        {
+          deposit: `npm run cli depositEscrow ${token} <amount>`,
+          authorize: `npm run cli authorizeEscrow ${token} ${payee} <maxLockedAmount> <maxLockSeconds> <maxLockCounts>`,
+          minLockSeconds,
+        },
+      );
+      // Actionable next steps (stderr in JSON mode, stdout in human mode).
+      out.info(
         chalk.yellow(
           `  → deposit funds:  npm run cli depositEscrow ${token} <amount>\n` +
             `  → authorize node: npm run cli authorizeEscrow ${token} ${payee} <maxLockedAmount> <maxLockSeconds> <maxLockCounts>\n` +
@@ -401,7 +427,11 @@ export async function fundServiceEscrow(
     }
     return true;
   } catch (error) {
-    console.error(chalk.red("Error verifying escrow funds:"), error);
+    out.fail(
+      "TX_FAILED",
+      `Error verifying escrow funds: ${errMsg(error)}`,
+      error,
+    );
     return false;
   }
 }
@@ -432,12 +462,10 @@ export async function pollServiceStatus(
       );
     } catch (error) {
       // Transient errors while polling should not abort the whole wait.
-      console.log(
-        chalk.yellow(
-          `  (temporary error fetching status: ${
-            (error as Error)?.message ?? error
-          })`,
-        ),
+      out.warn(
+        `  (temporary error fetching status: ${
+          (error as Error)?.message ?? error
+        })`,
       );
     }
 
@@ -445,7 +473,7 @@ export async function pollServiceStatus(
     if (job) {
       if (job.status !== lastStatus) {
         lastStatus = job.status;
-        console.log(
+        out.info(
           `  Status: ${colorForStatus(
             job.status,
             statusLabel(job.status, job.statusText),
@@ -461,12 +489,17 @@ export async function pollServiceStatus(
       }
 
       if (TERMINAL_FAILURE_STATUSES.includes(job.status)) {
-        throw new Error(
+        // Tag the error so the caller can tell a genuine terminal failure apart from a
+        // mere timeout: the service reaching a Failed state is NOT a soft "didn't start
+        // in time" case and must surface as a failure (with the terminal job), not ok:true.
+        const err = new ServicePollFailure(
           `Service ${serviceId} failed: ${statusLabel(
             job.status,
             job.statusText,
           )} (${job.status})`,
+          job,
         );
+        throw err;
       }
     }
 
@@ -553,40 +586,47 @@ export function preflightServicePorts(
   return problems;
 }
 
-export function printServiceJob(
+/**
+ * Human renderer for a ServiceJob — returns the block as a string so the same job
+ * can be printed (human mode) or carried by the JSON envelope via `out.result`. The
+ * node's ServiceJob has no `userData` field (it never echoes back the plaintext the
+ * caller sent), so the whole object is safe to emit in JSON mode.
+ */
+export function renderServiceJob(
   job: ServiceJob,
   opts?: { verbose?: boolean },
-): void {
+): string {
+  const lines: string[] = [];
   const header = colorForStatus(
     job.status,
     statusLabel(job.status, job.statusText),
   );
-  console.log(`\nService ${chalk.bold(job.serviceId)}   [${header}]`);
-  console.log(`  environment: ${job.environment}    owner: ${job.owner}`);
+  lines.push(`\nService ${chalk.bold(job.serviceId)}   [${header}]`);
+  lines.push(`  environment: ${job.environment}    owner: ${job.owner}`);
 
   const imageSpec = job.tag
     ? `${job.image}:${job.tag}`
     : job.checksum
       ? `${job.image}@${job.checksum}`
       : job.image;
-  console.log(`  image: ${imageSpec}`);
+  lines.push(`  image: ${imageSpec}`);
 
   const expires =
     typeof job.expiresAt === "number" && job.expiresAt > 0
       ? `${formatExpiry(job.expiresAt)}  (${relativeTime(job.expiresAt)})`
       : "n/a";
-  console.log(`  created: ${job.dateCreated}   expires: ${expires}`);
+  lines.push(`  created: ${job.dateCreated}   expires: ${expires}`);
 
   if (job.endpoints?.length) {
-    console.log("  endpoints:");
+    lines.push("  endpoints:");
     for (const ep of job.endpoints) {
       const hostPart = ep.hostPort ? ` → host port ${ep.hostPort}` : "";
-      console.log(
+      lines.push(
         `    → ${chalk.green(ep.url)}   (container port ${ep.containerPort}${hostPart})`,
       );
     }
   } else {
-    console.log("  endpoints: (not yet assigned — poll getServiceStatus)");
+    lines.push("  endpoints: (not yet assigned — poll getServiceStatus)");
   }
 
   // Pinned host ports the node reserved, keyed by containerPort-as-string
@@ -595,7 +635,7 @@ export function printServiceJob(
     job.requestedHostPorts &&
     Object.keys(job.requestedHostPorts).length > 0
   ) {
-    console.log(
+    lines.push(
       `  requested host ports: ${JSON.stringify(job.requestedHostPorts)}`,
     );
   }
@@ -608,13 +648,21 @@ export function printServiceJob(
     p.claimTx ? `claimTx ${p.claimTx}` : null,
   ].filter(Boolean);
   const extendCount = job.extendPayments?.length ?? 0;
-  console.log(
+  lines.push(
     `  payment: ${paymentBits.join(" ") || "n/a"}${
       extendCount ? `   extends: ${extendCount}` : ""
     }`,
   );
 
   if (opts?.verbose) {
-    console.log(util.inspect(job, false, null, true));
+    lines.push(util.inspect(job, false, null, true));
   }
+  return lines.join("\n");
+}
+
+export function printServiceJob(
+  job: ServiceJob,
+  opts?: { verbose?: boolean },
+): void {
+  console.log(renderServiceJob(job, opts));
 }

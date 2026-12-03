@@ -70,7 +70,13 @@ describe("Commands.resolveJobSubsidyProviders", function () {
   ): Promise<{ ret: string[] | undefined; out: string }> {
     const logs: string[] = [];
     const origLog = console.log;
+    const origErr = console.error;
+    // The method now routes notes through the `out` layer: out.info → console.log and
+    // out.warn → console.error. Capture both so warning notes are seen too.
     console.log = (...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    };
+    console.error = (...a: unknown[]) => {
       logs.push(a.map(String).join(" "));
     };
     try {
@@ -82,6 +88,7 @@ describe("Commands.resolveJobSubsidyProviders", function () {
       return { ret, out: logs.join("\n") };
     } finally {
       console.log = origLog;
+      console.error = origErr;
     }
   }
 

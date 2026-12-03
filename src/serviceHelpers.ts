@@ -469,7 +469,16 @@ export async function pollServiceStatus(
       );
     }
 
-    const job = (jobs ?? []).find((j) => j.serviceId === serviceId);
+    // When replacing a container (restart passes the outgoing containerId as
+    // notContainerId), ignore that container entirely — for BOTH the success check AND the
+    // terminal-failure check — so its lingering terminal state doesn't fail the new run.
+    // While only the outgoing container is present, `job` is undefined and we keep polling.
+    const jobsForService = (jobs ?? []).filter(
+      (j) => j.serviceId === serviceId,
+    );
+    const job = notContainerId
+      ? jobsForService.find((j) => j.containerId !== notContainerId)
+      : jobsForService[0];
     if (job) {
       if (job.status !== lastStatus) {
         lastStatus = job.status;
@@ -481,10 +490,7 @@ export async function pollServiceStatus(
         );
       }
 
-      const matchesContainer =
-        !notContainerId || job.containerId !== notContainerId;
-
-      if (job.status === target && matchesContainer) {
+      if (job.status === target) {
         return job;
       }
 

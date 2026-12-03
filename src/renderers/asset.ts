@@ -87,7 +87,8 @@ export function renderDDO(ddo: unknown): string {
 
 function nftLabel(addr: string | undefined, nft: any): string | undefined {
   if (!addr) return undefined;
-  const sym = [nft.name, nft.symbol].filter(Boolean).join(" / ");
+  // clean(): NFT name/symbol are node/DDO-authored and untrusted — strip terminal controls.
+  const sym = [clean(nft.name), clean(nft.symbol)].filter(Boolean).join(" / ");
   return sym ? `${shortAddr(addr)}  (${sym})` : shortAddr(addr);
 }
 
@@ -98,7 +99,8 @@ export function renderComputeJobs(jobs: ComputeJob[]): string {
 
 function renderJob(job: ComputeJob): string {
   const lines: string[] = [];
-  const label = statusLabel(job.status, job.statusText);
+  // clean(): statusLabel preserves the node-provided statusText, which is untrusted.
+  const label = clean(statusLabel(job.status, job.statusText));
   lines.push(`Job ${job.jobId}   [${label} (${job.status})]`);
   lines.push(`  status:      ${label} (${job.status})`);
   lines.push(`  owner:       ${shortAddr(job.owner)}`);

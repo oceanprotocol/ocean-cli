@@ -702,7 +702,16 @@ export class Commands {
       this.indexingParams,
       this.oceanNodeUrl,
     );
-    if (!resolved) return;
+    if (!resolved) {
+      // resolveComputeInputs logged the specific reason to stderr but returned null without
+      // recording a failure — record one here so the command is ok:false / exits non-zero
+      // instead of silently ok:true with data:null.
+      out.fail(
+        "NOT_FOUND",
+        "Could not resolve the compute dataset(s)/algorithm (an asset is not indexed, has no service, or the input is invalid). See the error above.",
+      );
+      return;
+    }
     const { assets, algo, ddos, algoDdo } = resolved;
     let { providerURI } = resolved;
 
@@ -1179,7 +1188,16 @@ export class Commands {
       this.indexingParams,
       this.oceanNodeUrl,
     );
-    if (!resolved) return;
+    if (!resolved) {
+      // resolveComputeInputs logged the specific reason to stderr but returned null without
+      // recording a failure — record one here so the command is ok:false / exits non-zero
+      // instead of silently ok:true with data:null.
+      out.fail(
+        "NOT_FOUND",
+        "Could not resolve the compute dataset(s)/algorithm (an asset is not indexed, has no service, or the input is invalid). See the error above.",
+      );
+      return;
+    }
     const { assets, algo, ddos, algoDdo } = resolved;
     let { providerURI } = resolved;
 
@@ -1813,7 +1831,16 @@ export class Commands {
       this.indexingParams,
       this.oceanNodeUrl,
     );
-    if (!resolved) return;
+    if (!resolved) {
+      // resolveComputeInputs logged the specific reason to stderr but returned null without
+      // recording a failure — record one here so the command is ok:false / exits non-zero
+      // instead of silently ok:true with data:null.
+      out.fail(
+        "NOT_FOUND",
+        "Could not resolve the compute dataset(s)/algorithm (an asset is not indexed, has no service, or the input is invalid). See the error above.",
+      );
+      return;
+    }
     const { assets, algo, ddos, algoDdo } = resolved;
     let { providerURI } = resolved;
 
@@ -2161,7 +2188,7 @@ export class Commands {
             rows: [],
             failed: timedOut
               ? `timed out after ${secs}s`
-              : `${error?.message ?? error}`,
+              : `${error?.message || error || "unknown error"}`,
           };
         }
       }),
@@ -2185,7 +2212,9 @@ export class Commands {
     // lookup failed there is no "no providers found" answer to report — emit an error.
     // When only some failed, keep the surviving tier's results but record a warning so a
     // JSON consumer doesn't read an incomplete list as the complete set.
-    const failedTiers = outcomes.filter((o) => o.failed);
+    // Test `!== undefined` (not truthiness): a tier that rejected with an empty message
+    // still failed and must not be dropped (which would mask an all-tiers-failed search).
+    const failedTiers = outcomes.filter((o) => o.failed !== undefined);
     if (failedTiers.length === outcomes.length) {
       out.fail(
         "NODE_ERROR",
@@ -2443,8 +2472,14 @@ export class Commands {
     if (templates.length < 1) {
       // JSON mode: an empty but well-formed catalogue in the envelope. Human mode: the
       // note, plus the legacy machine-parseable line when --raw is set (stdout only).
-      out.result({ templates: [], shown: 0, hiddenUnlisted: 0 }, () =>
-        chalk.yellow("Node has no Service-on-Demand templates configured."),
+      out.result(
+        {
+          templates: [],
+          shown: 0,
+          hiddenUnlisted: 0,
+          ...(opts.raw ? { rawTemplates: [] } : {}),
+        },
+        () => chalk.yellow("Node has no Service-on-Demand templates configured."),
       );
       if (opts.raw && !out.isJson()) console.log("Service templates: []");
       return;
@@ -2471,6 +2506,9 @@ export class Commands {
           })),
           shown: items.length,
           hiddenUnlisted,
+          // --raw contract: also expose the FULL (unfiltered) catalogue in JSON mode, matching
+          // the legacy human-only raw line, so a category filter doesn't hide the rest.
+          ...(opts.raw ? { rawTemplates: templates } : {}),
         },
         () => renderTemplatesCatalogue(items, hiddenUnlisted),
       );
@@ -4078,7 +4116,7 @@ export class Commands {
     return Number(amount);
   }
 
-  public async getEscrowBalance(token: string): Promise<number> {
+  public async getEscrowBalance(token: string): Promise<number | undefined> {
     try {
       const amount = await this.fetchEscrowBalance(token);
       out.result(
@@ -4092,7 +4130,9 @@ export class Commands {
         `Error getting escrow balance: ${errMsg(error)}`,
         error,
       );
-      return undefined as unknown as number;
+      // Honest return type: on failure there is no balance. (The sole caller ignores the
+      // return and relies on out.fail; never claim a number we don't have.)
+      return undefined;
     }
   }
 
@@ -4324,18 +4364,27 @@ export class Commands {
             expirySeconds * 1000 < Date.now() ? " — EXPIRED/revoked" : ""
           }`;
 
+    const authEntry = {
+      // Escrow v2: currentLockedAmount reflects only the payer's OWN locked funds (P), not
+      // any provider-sponsored portion (S). The sponsored bucket is read via getEscrowInfo.
+      currentLockedAmount: Number(currentLockedAmount),
+      // Exact decimal strings for on-chain integer counts/limits: Number() would round a
+      // value above 2^53 (a uint256 limit can be huge), making JSON disagree with the human
+      // output below, which prints the exact bigint.
+      currentLocks: authorization.currentLocks.toString(),
+      maxLockedAmount: Number(maxLockedAmount),
+      maxLockSeconds: authorization.maxLockSeconds.toString(),
+      maxLockCounts: authorization.maxLockCounts.toString(),
+      expiryTimestamp: expirySeconds || 0,
+    };
     out.result(
       {
         token,
         payee,
-        // Escrow v2: currentLockedAmount reflects only the payer's OWN locked funds (P), not
-        // any provider-sponsored portion (S). The sponsored bucket is read via getEscrowInfo.
-        currentLockedAmount: Number(currentLockedAmount),
-        currentLocks: Number(authorization.currentLocks),
-        maxLockedAmount: Number(maxLockedAmount),
-        maxLockSeconds: Number(authorization.maxLockSeconds),
-        maxLockCounts: Number(authorization.maxLockCounts),
-        expiryTimestamp: expirySeconds || 0,
+        ...authEntry,
+        // Also expose it inside the same `authorizations` array the empty-result branch
+        // returns, so a client can read one consistent shape in both cases.
+        authorizations: [authEntry],
       },
       () =>
         [
@@ -5047,8 +5096,20 @@ export class Commands {
   }
 
   public async checkAccessList(args: string[]): Promise<void> {
+    const accessListAddress = args[0];
+    // Hoisted so the outer catch can still emit checks already completed before a later
+    // user's balance lookup throws.
+    const results: { user: string; hasAccess: boolean; balance: string }[] = [];
+    const renderResults = (): string =>
+      results
+        .map((r) =>
+          r.hasAccess
+            ? chalk.green(`✓ ${r.user}: Has access (balance: ${r.balance})`)
+            : chalk.red(`✗ ${r.user}: No access`),
+        )
+        .join("\n");
+    let resultEmitted = false;
     try {
-      const accessListAddress = args[0];
       const users = args[1].split(",").map((u) => u.trim());
 
       if (!accessListAddress || users.length === 0) {
@@ -5069,25 +5130,19 @@ export class Commands {
         chalk.cyan(`Checking access list for ${users.length} user(s)...\n`),
       );
 
-      const results: { user: string; hasAccess: boolean; balance: string }[] =
-        [];
       for (const user of users) {
         const balance = await accessList.balance(user);
         const hasAccess = Number(balance) > 0;
         results.push({ user, hasAccess, balance: balance.toString() });
       }
-      out.result({ accessList: accessListAddress, results }, () =>
-        results
-          .map((r) =>
-            r.hasAccess
-              ? chalk.green(`✓ ${r.user}: Has access (balance: ${r.balance})`)
-              : chalk.red(`✗ ${r.user}: No access`),
-          )
-          .join("\n"),
-      );
+      out.result({ accessList: accessListAddress, results }, renderResults);
+      resultEmitted = true;
     } catch (error) {
-      // out.fail records the error so one-shot mode exits non-zero via out.end();
-      // no need to rethrow (the REPL stays alive because the action resolves).
+      // Emit the checks already completed as partial data, then record the failure
+      // (out.fail drives the non-zero one-shot exit).
+      if (!resultEmitted && results.length) {
+        out.result({ accessList: accessListAddress, results }, renderResults);
+      }
       out.fail(
         "NODE_ERROR",
         `Error checking access list: ${errMsg(error)}`,
@@ -5230,10 +5285,11 @@ export class Commands {
         } catch {
           remainingBalance = undefined;
         }
+        // Fail safe: if the post-burn balance read failed we cannot CONFIRM revocation,
+        // so treat the user as still holding access (flag incomplete, request a re-run)
+        // regardless of the pre-burn snapshot count — never report success unverified.
         const stillHasAccess =
-          remainingBalance === undefined
-            ? removedCount < balanceNum
-            : remainingBalance > 0;
+          remainingBalance === undefined ? true : remainingBalance > 0;
         if (stillHasAccess) {
           incompleteUsers.push(user);
           if (remainingBalance !== undefined && removedCount === balanceNum) {

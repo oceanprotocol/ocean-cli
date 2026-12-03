@@ -227,8 +227,10 @@ describe("Ocean CLI Escrow", function () {
       err = e;
     }
     expect(failed, "authorize was expected to fail on a bad expiry").to.be.true;
+    // Match the real validation message only — NOT "not-a-timestamp", which also appears
+    // in the echoed command inside err.message and would pass vacuously.
     expect(err.stderr || err.message || "").to.match(
-      /expiryTimestamp must be|not-a-timestamp|Authorization failed/i,
+      /expiryTimestamp must be a non-negative/i,
     );
   });
 

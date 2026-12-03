@@ -41,6 +41,7 @@ interface State {
   error: ErrorEnvelope | null;
   warnings: string[];
   active: boolean; // between begin() and end()
+  suppressed: boolean; // true -> end() writes no JSON envelope (help/version text-only)
 }
 
 function freshState(): State {
@@ -52,6 +53,7 @@ function freshState(): State {
     error: null,
     warnings: [],
     active: false,
+    suppressed: false,
   };
 }
 
@@ -94,22 +96,26 @@ function restoreConsole(): void {
  * a bare `--`. Never throws — validating the value is commander's job (4.3).
  */
 export function detectOutputFormat(tokens: string[]): OutputFormat {
+  // LAST valid occurrence wins, matching commander's handling of a repeated
+  // `--output-format` option. If startup used first-match here while the preAction
+  // read commander's last-wins value, the two could pick different formats for the
+  // same invocation (startup diagnostics in one mode, the command in the other).
+  let found: OutputFormat | undefined;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (t === "--") break;
     if (t === "--output-format") {
       const v = tokens[i + 1];
-      if (v === "json") return "json";
-      if (v === "human") return "human";
-      break;
-    }
-    if (t.startsWith("--output-format=")) {
+      if (v === "json") found = "json";
+      else if (v === "human") found = "human";
+      // An invalid/missing value is left for commander to validate (4.3).
+    } else if (t.startsWith("--output-format=")) {
       const v = t.slice("--output-format=".length);
-      if (v === "json") return "json";
-      if (v === "human") return "human";
-      break;
+      if (v === "json") found = "json";
+      else if (v === "human") found = "human";
     }
   }
+  if (found) return found;
   return process.env.OCEAN_CLI_OUTPUT_FORMAT === "json" ? "json" : "human";
 }
 
@@ -130,7 +136,14 @@ export function errMsg(e: unknown): string {
     if (typeof anyE.reason === "string") return anyE.reason;
     if (typeof anyE.message === "string") return anyE.message;
   }
-  return e instanceof Error ? e.message : String(e);
+  if (e instanceof Error) return e.message;
+  try {
+    return String(e);
+  } catch {
+    // A prototype-less object (Object.create(null)) or a hostile toString can make
+    // String(e) throw — the error formatter must never throw itself.
+    return "Unknown error";
+  }
 }
 
 /**
@@ -148,16 +161,23 @@ export function toJson(value: unknown): unknown {
     if (t === "bigint") return (v as bigint).toString(10);
     if (t === "undefined" || t === "function" || t === "symbol") return undefined;
     if (t === "number" || t === "boolean" || t === "string") return v;
-    if (v instanceof Date) return v.toISOString();
+    // Invalid dates (new Date(NaN)) throw from toISOString(); emit null instead so the
+    // whole envelope isn't lost to a thrown serialization.
+    if (v instanceof Date) return isNaN(v.getTime()) ? null : v.toISOString();
     if (v instanceof Uint8Array) {
       let hex = "0x";
       for (const b of v) hex += b.toString(16).padStart(2, "0");
       return hex;
     }
     if (v instanceof Error) {
+      if (seen.has(v)) return "[Circular]";
+      seen.add(v);
       const out: Record<string, unknown> = { message: v.message };
       const code = (v as unknown as { code?: unknown }).code;
-      if (code !== undefined) out.code = code;
+      // walk() the code: it may be a bigint (JSON.stringify throws on those) or refer back
+      // to the error (a cycle) — tracking the error in `seen` first breaks that.
+      if (code !== undefined) out.code = walk(code);
+      seen.delete(v);
       return out;
     }
     // `seen` tracks ANCESTORS only (added on entry, removed on exit), so a shared
@@ -166,7 +186,9 @@ export function toJson(value: unknown): unknown {
     if (v instanceof Map) {
       if (seen.has(v)) return "[Circular]";
       seen.add(v);
-      const obj: Record<string, unknown> = {};
+      // Null-prototype: an own "__proto__" key would otherwise hit the inherited setter
+      // and never become an own property (silently dropped from the envelope).
+      const obj: Record<string, unknown> = Object.create(null);
       for (const [k, val] of v) obj[String(k)] = walk(val);
       seen.delete(v);
       return obj;
@@ -188,7 +210,8 @@ export function toJson(value: unknown): unknown {
     if (t === "object") {
       if (seen.has(v as object)) return "[Circular]";
       seen.add(v as object);
-      const obj: Record<string, unknown> = {};
+      // Null-prototype so an own "__proto__" key is kept as a real key (see Map above).
+      const obj: Record<string, unknown> = Object.create(null);
       for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
         const w = walk(val);
         if (w !== undefined) obj[k] = w;
@@ -257,6 +280,15 @@ export const out = {
 
   isJson(): boolean {
     return state.format === "json";
+  },
+
+  /**
+   * Mark the current scope as text-only: end() will restore the console and reset the
+   * scope but write NO JSON envelope. For commands whose entire output is human-readable
+   * text (help/version) even in JSON mode, so stdout isn't polluted with a stray envelope.
+   */
+  suppressEnvelope(): void {
+    state.suppressed = true;
   },
 
   /** Progress / informational output. stdout in human mode, stderr in JSON mode. */
@@ -342,7 +374,7 @@ export const out = {
     // throws — otherwise the failed scope stays active and the next begin() would treat a
     // new command as part of it (retaining its result/error).
     try {
-      if (state.format === "json") {
+      if (state.format === "json" && !state.suppressed) {
         process.stdout.write(JSON.stringify(buildEnvelope()) + "\n");
       }
     } finally {

@@ -133,9 +133,19 @@ async function runTokens(tokens: string[]): Promise<void> {
     await program.parseAsync(tokens, { from: "user" });
   } catch (error) {
     if (error instanceof CommanderError) {
-      // commander already printed it (human/stderr). In JSON mode, record it so
-      // the envelope is ok:false — but don't re-print it.
-      if (out.isJson()) out.fail(codeForError(error), errMsg(error), error);
+      // --help / --version print text and exit 0 — they are not errors. Suppress the
+      // JSON envelope (text-only output) instead of recording a bogus failure.
+      if (
+        error.code === "commander.helpDisplayed" ||
+        error.code === "commander.version" ||
+        error.exitCode === 0
+      ) {
+        out.suppressEnvelope();
+      } else if (out.isJson()) {
+        // commander already printed it (human/stderr). In JSON mode, record it so
+        // the envelope is ok:false — but don't re-print it.
+        out.fail(codeForError(error), errMsg(error), error);
+      }
     } else {
       out.fail(codeForError(error), `Command error: ${errMsg(error)}`, error);
     }

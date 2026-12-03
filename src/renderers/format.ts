@@ -59,7 +59,9 @@ export function formatTimestamp(v: string | number): string {
     ms = v < 1e12 ? v * 1000 : v;
   } else {
     const trimmed = v.trim();
-    if (/^\d+$/.test(trimmed)) {
+    // Accept a fractional epoch too (e.g. "1700000000.5"), so a numeric string behaves like
+    // the equivalent number input instead of falling through to Date, which can't parse it.
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
       const n = Number(trimmed);
       ms = n < 1e12 ? n * 1000 : n;
     } else {

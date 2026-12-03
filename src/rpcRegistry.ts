@@ -757,6 +757,25 @@ export function redactRpcUrl(url: string): string {
   return u.toString();
 }
 
+/**
+ * Redact credentials from any RPC URL embedded in a free-form string (an error message or
+ * diagnostic) before it is shown to the user or serialized into a JSON envelope. When the
+ * known URLs are supplied, each full occurrence is replaced with its redactRpcUrl() form
+ * (so path/query API keys are redacted too); as a backstop, userinfo credentials
+ * ("scheme://user:pass@…") in any remaining URL-shaped substring are masked. Best-effort
+ * and never throws — a value that does not look like a URL is left untouched.
+ */
+export function redactUrlsInText(text: string, urls: string[] = []): string {
+  let out = text;
+  for (const u of urls) {
+    if (u && out.includes(u)) out = out.split(u).join(redactRpcUrl(u));
+  }
+  // Backstop: mask userinfo in any URL-shaped substring the loop above didn't cover
+  // (e.g. a malformed URL the registry rejected, so it never reached redactRpcUrl).
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***@");
+  return out;
+}
+
 // Clear the per-chain ocean.js Config cache. Needed after ADDRESS_FILE changes at runtime
 // (setConfig addressFile): ConfigHelper reads ADDRESS_FILE at call time, and getConfigFor
 // memoizes its result per chain, so a stale config would otherwise be reused.

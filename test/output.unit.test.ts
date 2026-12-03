@@ -68,6 +68,16 @@ describe("output.toJson", () => {
 });
 
 describe("output.detectOutputFormat", () => {
+  // Save/restore the real env so a runner that sets OCEAN_CLI_OUTPUT_FORMAT is not
+  // permanently cleared by these tests (which would leak into later suites).
+  let prevFormat: string | undefined;
+  beforeEach(() => {
+    prevFormat = process.env.OCEAN_CLI_OUTPUT_FORMAT;
+  });
+  afterEach(() => {
+    if (prevFormat === undefined) delete process.env.OCEAN_CLI_OUTPUT_FORMAT;
+    else process.env.OCEAN_CLI_OUTPUT_FORMAT = prevFormat;
+  });
   const clearEnv = (): void => {
     delete process.env.OCEAN_CLI_OUTPUT_FORMAT;
   };
@@ -108,6 +118,21 @@ describe("output.detectOutputFormat", () => {
       detectOutputFormat(["getNode", "--output-format", "human"]),
     ).to.equal("human");
     clearEnv();
+  });
+  it("last --output-format wins (matches commander's last-value semantics)", () => {
+    clearEnv();
+    expect(
+      detectOutputFormat([
+        "x",
+        "--output-format",
+        "json",
+        "--output-format",
+        "human",
+      ]),
+    ).to.equal("human");
+    expect(
+      detectOutputFormat(["x", "--output-format=human", "--output-format=json"]),
+    ).to.equal("json");
   });
 });
 
@@ -185,7 +210,9 @@ describe("output.out behaviour", () => {
       expect(() => out.result(2)).to.throw(/more than once/);
       out.end();
     } finally {
-      process.env.NODE_ENV = prev;
+      // Restore exactly: assigning an undefined `prev` would create the string "undefined".
+      if (prev === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prev;
     }
   });
 

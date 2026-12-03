@@ -1,5 +1,11 @@
 import type { NodeStatus } from "@oceanprotocol/lib";
-import { formatBytes, formatDuration, shortAddr, clean } from "./format.js";
+import {
+  formatBytes,
+  formatDuration,
+  formatTimestamp,
+  shortAddr,
+  clean,
+} from "./format.js";
 
 type Standing = "direct" | "maybe" | "no";
 
@@ -174,10 +180,15 @@ function maintenanceLine(s: any): string {
     extra.push(`${s.maintenance.runningComputeJobs} compute jobs`);
   if (s.maintenance.runningServices !== undefined)
     extra.push(`${s.maintenance.runningServices} services`);
-  return `ENABLED (draining)${extra.length ? ` — ${extra.join(", ")} still running` : ""}`;
+  const running = extra.length ? ` — ${extra.join(", ")} still running` : "";
+  // Restore the expected drain-end time when the node reports one.
+  const end = s.maintenance.latestExpectedEndTime
+    ? `, expected drain end ${formatTimestamp(s.maintenance.latestExpectedEndTime)}`
+    : "";
+  return `ENABLED (draining)${running}${end}`;
 }
 
-/** Masked key/value summary for `getNodeConfig` (full config via --file / --output-format json). */
+/** Masked key/value summary for `getNodeConfig` (full config via --file only; JSON output is masked too). */
 export function renderNodeConfig(config: unknown): string {
   const c = (config || {}) as Record<string, unknown>;
   const keys = Object.keys(c);
@@ -189,7 +200,7 @@ export function renderNodeConfig(config: unknown): string {
   }
   if (keys.length > 20) lines.push(`  … ${keys.length} keys total`);
   lines.push(
-    "  Full config: getNodeConfig --file config.json   (or --output-format json)",
+    "  Full (unmasked) config: getNodeConfig --file config.json   (JSON output is masked too)",
   );
   return lines.join("\n");
 }

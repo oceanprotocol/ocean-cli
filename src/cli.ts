@@ -59,6 +59,7 @@ import {
   removeChain,
   clearConfigCache,
   redactRpcUrl,
+  redactUrlsInText,
 } from "./rpcRegistry.js";
 import {
   loadComputeSpec,
@@ -871,7 +872,12 @@ export async function createCLI() {
       try {
         parseRpcEnv(process.env.RPC);
       } catch (e) {
-        out.fail("INVALID_ARGUMENT", errMsg(e), e);
+        // The parse error can echo the raw RPC value (which may embed credentials);
+        // redact it before it reaches stderr/JSON, and attach only a safe detail field
+        // (never the raw error object, which could carry the value too).
+        out.fail("INVALID_ARGUMENT", redactUrlsInText(errMsg(e)), {
+          source: "env RPC",
+        });
         out.end();
         process.exit(1);
       }
@@ -982,6 +988,9 @@ export async function createCLI() {
     .action(() => {
       // Human-only text; straight to stdout so the JSON safety net never diverts it.
       process.stdout.write(formatGroupedHelp(program) + "\n");
+      // Even under --output-format json this command is text-only; suppress the trailing
+      // JSON envelope so stdout isn't help text followed by an envelope.
+      out.suppressEnvelope();
     });
 
   // setNode command. The switch itself never touches the RPC/signer: choosing a node is
@@ -1460,7 +1469,9 @@ export async function createCLI() {
         }
         const list = listSubsidyProviders(id);
         if (list.length === 0) {
-          out.result({ chainId: id, subsidyProviders: [] }, () =>
+          // Same schema as the populated case below (subsidyProviders keyed by chainId), so
+          // a client reads one consistent shape whether or not providers exist.
+          out.result({ subsidyProviders: { [String(id)]: [] } }, () =>
             chalk.yellow(
               `No subsidy providers saved for chain ${id}. Add one with \`addSubsidyProvider ${id} <address>\`.`,
             ),
@@ -1645,20 +1656,29 @@ export async function createCLI() {
       }
       try {
         await addChain(id, urls);
+        // Report the URLs the registry actually accepted (addChain may drop invalid or
+        // duplicate ones), read back from the registry, then redacted — not the raw input.
+        const accepted =
+          listChains().find((c) => c.chainId === id)?.urls ?? urls;
         out.result(
           {
             chainId: id,
             // Redact credentials embedded in RPC URLs; the registry keeps the real URLs.
-            urls: urls.map(redactRpcUrl),
+            urls: accepted.map(redactRpcUrl),
             configuredChains: listChains().map((c) => c.chainId),
           },
           () =>
             chalk.green(
-              `Chain ${id} registered with ${urls.length} URL(s). Configured chains: ${configuredChainList()}.`,
+              `Chain ${id} registered with ${accepted.length} URL(s). Configured chains: ${configuredChainList()}.`,
             ),
         );
       } catch (e) {
-        out.fail("INVALID_ARGUMENT", (e as Error).message, e);
+        // addChain verifies each URL against its RPC; the failure can embed the URL
+        // (with credentials) in its message/fields. Redact using the known URLs, and
+        // attach only a safe detail field (never the raw error object).
+        out.fail("INVALID_ARGUMENT", redactUrlsInText((e as Error).message, urls), {
+          chainId: id,
+        });
       }
     });
 
@@ -1937,14 +1957,25 @@ export async function createCLI() {
       const key = options.key || keyArg;
       // Structured RPC view (chainId → urls), redacted like the human output so API keys
       // embedded in URLs never leak into the JSON envelope either.
-      const rpcData = () => {
+      const rpcData = (): { chainId: number | null; urls: string[] }[] => {
         try {
           loadRegistry();
         } catch {
           /* malformed env RPC is reported at startup */
         }
         try {
-          return listChains().map((c) => ({
+          const chains = listChains();
+          // Mirror the human output: a legacy single env URL whose chainId has not been
+          // probed yet shows as pending (unknown chainId) rather than an empty list — and
+          // without performing a network probe here.
+          if (
+            chains.length === 0 &&
+            process.env.RPC &&
+            envRpcChainIds().size === 0
+          ) {
+            return [{ chainId: null, urls: [redactRpcUrl(process.env.RPC)] }];
+          }
+          return chains.map((c) => ({
             chainId: c.chainId,
             urls: c.urls.map(redactRpcUrl),
           }));
@@ -2143,10 +2174,24 @@ export async function createCLI() {
           },
         );
       } else {
+        // A live (non-nextStart) setting with no env override was already applied to
+        // process.env above, so the write failure still changed this session — say so,
+        // so a REPL user knows subsequent commands use the new value.
+        const sessionChanged = !isEnvProvided(entry.env) && !entry.nextStart;
         out.fail(
           "IO_ERROR",
           `Could not save ${entry.key} to ${configFilePath()}.`,
+          sessionChanged
+            ? { sessionValue: envStr, persisted: false }
+            : undefined,
         );
+        if (sessionChanged) {
+          out.info(
+            chalk.yellow(
+              `${entry.key} = ${envStr} is active for THIS session only — it was not saved and won't survive a restart.`,
+            ),
+          );
+        }
       }
     });
 
@@ -2218,6 +2263,14 @@ export async function createCLI() {
             lines.push(
               chalk.green(`${entry.key} removed from ${configFilePath()}.`),
             );
+          } else if (envStillSet) {
+            // The file write failed AND the env override still wins, so nothing changed —
+            // don't claim a session-only removal.
+            lines.push(
+              chalk.yellow(
+                `No change: the config file was not updated and ${entry.env} still overrides it in your environment.`,
+              ),
+            );
           } else {
             // updateConfigFile already warned why it could not write; don't claim a
             // persistent removal. The session env change above still applies.
@@ -2244,7 +2297,9 @@ export async function createCLI() {
       if (!removed) {
         out.fail(
           "IO_ERROR",
-          `Could not persist removal of ${entry.key} to ${configFilePath()} — the change applies to this session only and will not survive a restart.`,
+          envStillSet
+            ? `Could not persist removal of ${entry.key} to ${configFilePath()}, and ${entry.env} still overrides it in your environment — nothing changed.`
+            : `Could not persist removal of ${entry.key} to ${configFilePath()} — the change applies to this session only and will not survive a restart.`,
         );
       }
     });
@@ -4844,6 +4899,15 @@ export async function createCLI() {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
       const flags = options as SearchFlags;
+      // The interactive wizard prompts via enquirer, which writes to stdout — that would
+      // corrupt the single-document JSON envelope. In JSON mode require explicit flags.
+      if (!hasSearchFlags(flags) && out.isJson()) {
+        out.fail(
+          "INVALID_ARGUMENT",
+          "searchComputeResources needs explicit filter flags in JSON mode (the interactive wizard writes to stdout). Pass --chain / --token / --max-price / --duration / --order-by.",
+        );
+        return;
+      }
       const params = hasSearchFlags(flags)
         ? buildParamsFromFlags(flags, chainId)
         : await runResourceWizard(chainId);

@@ -2,6 +2,15 @@ import fs from "fs";
 import path from "path";
 import util from "util";
 import { pipeline } from "stream/promises";
+import { out, errMsg } from "./output.js";
+import { renderComputeEnvironments } from "./renderers/compute.js";
+import { renderDDO, renderComputeJobs } from "./renderers/asset.js";
+import {
+  renderTemplatesCatalogue,
+  renderTemplateDetail,
+  renderTemplatePlan,
+  renderTemplateSaved,
+} from "./renderers/templates.js";
 import {
   createAssetUtil,
   handleComputeOrder,
@@ -13,10 +22,10 @@ import {
   resolveComputeInputs,
   isOrderable,
   computeJobChainIds,
-  summarizeComputeEnvFees,
-  summarizeServiceOnDemand,
   prefundedLockUnits,
   resolveSubsidyProviderAddresses,
+  parseAuthTokenOptions,
+  AuthTokenCliOptions,
   mergeSavedSubsidyProviders,
 } from "./helpers.js";
 import {
@@ -32,7 +41,6 @@ import {
   listChains,
 } from "./rpcRegistry.js";
 import {
-  Aquarius,
   ComputeAsset,
   ComputeJob,
   Config,
@@ -66,6 +74,10 @@ import {
   ServiceStartParams,
   ServiceStatusNumber,
   ServiceTemplatePublic,
+  AuthTokenOptions,
+  AuthTokenPolicy,
+  UNRESTRICTED_AUDIENCE,
+  decodeJwt,
 } from "@oceanprotocol/lib";
 import {
   Asset,
@@ -98,8 +110,9 @@ import {
   quoteServicePayerShare,
   fundServiceEscrow,
   pollServiceStatus,
+  ServicePollFailure,
   preflightServicePorts,
-  printServiceJob,
+  renderServiceJob,
   formatExpiry,
   statusLabel,
   isTerminal,
@@ -121,9 +134,7 @@ import {
   findUnfilledPlaceholders,
   resolveTemplateStart,
   selectTemplates,
-  templateDetailLines,
-  templatePlanLines,
-  templateSummaryLines,
+  templatePlanData,
 } from "./templateHelpers.js";
 import { formatSpecErrors, validateServiceSpec } from "./jobSpec.js";
 import { escrowContractFor } from "./escrowHelpers.js";
@@ -184,7 +195,6 @@ function formatAmountDiff(total: number, share: string): string {
 export class Commands {
   public signer: Signer;
   public config: Config;
-  public aquarius: Aquarius;
   public oceanNodeUrl: string;
   // optional settings for indexing wait time
   private indexingParams: IndexerWaitParams;
@@ -204,9 +214,10 @@ export class Commands {
     }
     this.oceanNodeUrl = process.env.NODE_URL;
     this.indexingParams = getIndexingWaitSettings();
-    console.log("Using Ocean Node URL :", this.oceanNodeUrl);
+    // A startup diagnostic, not a command result: keep it on stderr (console.error
+    // is not rebound by the JSON safety net, so stdout stays clean in both modes).
+    console.error("Using Ocean Node URL :", this.oceanNodeUrl);
     this.config.nodeUri = this.oceanNodeUrl;
-    this.aquarius = new Aquarius(this.oceanNodeUrl);
   }
 
   // ---------------------------------------------------------------------------
@@ -253,19 +264,18 @@ export class Commands {
   ): Promise<boolean> {
     const cid = Number(rawChainId);
     if (!Number.isInteger(cid) || cid <= 0) {
-      console.error(
-        chalk.red(
-          `${label} has no valid chainId (got ${JSON.stringify(
-            rawChainId,
-          )}); cannot determine which chain to use.`,
-        ),
+      out.fail(
+        "INVALID_ARGUMENT",
+        `${label} has no valid chainId (got ${JSON.stringify(
+          rawChainId,
+        )}); cannot determine which chain to use.`,
       );
       return false;
     }
     try {
       await this.useChain(cid);
     } catch (e) {
-      console.error(chalk.red((e as Error).message));
+      out.fail("CHAIN_NOT_CONFIGURED", (e as Error).message, e);
       return false;
     }
     return true;
@@ -289,21 +299,20 @@ export class Commands {
     } catch (e) {
       // A malformed DDO (non-null but no resolvable chainId) — fail clearly here rather
       // than crashing later as orderCtxFor(NaN) mid-ordering.
-      console.error(chalk.red((e as Error).message));
+      out.fail("INVALID_ARGUMENT", (e as Error).message, e);
       return false;
     }
     const missing = needed.filter((c) => !hasChain(c));
     if (missing.length > 0) {
-      console.error(
-        chalk.red(
-          `Compute job needs RPC chain(s) ${missing.join(", ")} but they are not ` +
-            `configured. Add each with 'addChain <chainId> <rpcUrl>'. Configured ` +
-            `chains: ${
-              listChains()
-                .map((c) => c.chainId)
-                .join(", ") || "none"
-            }.`,
-        ),
+      out.fail(
+        "CHAIN_NOT_CONFIGURED",
+        `Compute job needs RPC chain(s) ${missing.join(", ")} but they are not ` +
+          `configured. Add each with 'addChain <chainId> <rpcUrl>'. Configured ` +
+          `chains: ${
+            listChains()
+              .map((c) => c.chainId)
+              .join(", ") || "none"
+          }.`,
       );
       return false;
     }
@@ -313,13 +322,12 @@ export class Commands {
     // paid) when a later asset's chain has no config.
     const unconfigured = needed.filter((c) => !getConfigFor(c));
     if (unconfigured.length > 0) {
-      console.error(
-        chalk.red(
-          `Compute job needs ocean.js contract config for chain(s) ` +
-            `${unconfigured.join(", ")}, but ConfigHelper has none and ADDRESS_FILE ` +
-            `supplies none. Point ADDRESS_FILE at a deployment for these chains, or use ` +
-            `chains ocean.js supports.`,
-        ),
+      out.fail(
+        "CHAIN_NOT_CONFIGURED",
+        `Compute job needs ocean.js contract config for chain(s) ` +
+          `${unconfigured.join(", ")}, but ConfigHelper has none and ADDRESS_FILE ` +
+          `supplies none. Point ADDRESS_FILE at a deployment for these chains, or use ` +
+          `chains ocean.js supports.`,
       );
       return false;
     }
@@ -342,7 +350,7 @@ export class Commands {
   public async start() {
     console.log("Starting the interactive CLI flow...\n\n");
     const data = await interactiveFlow(this.oceanNodeUrl); // Collect data via CLI
-    await publishAsset(this.aquarius, data, this.signer, this.config); // Publish asset with collected data
+    await publishAsset(data, this.signer, this.config); // Publish asset with collected data
   }
 
   // utils
@@ -354,13 +362,12 @@ export class Commands {
 
   // commands
   public async publish(args: string[]) {
-    console.log("start publishing");
+    out.info("start publishing");
     let asset;
     try {
       asset = JSON.parse(fs.readFileSync(args[1], "utf8"));
     } catch (e) {
-      console.error("Cannot read metadata from " + args[1]);
-      console.error(e);
+      out.fail("IO_ERROR", `Cannot read metadata from ${args[1]}`, e);
       return;
     }
     const encryptDDO = args[2] === "false" ? false : true;
@@ -381,13 +388,18 @@ export class Commands {
         asset,
         this.oceanNodeUrl,
         this.config,
-        this.aquarius,
         encryptDDO,
       );
-      console.log("Asset published. ID:  " + urlAssetId);
+      out.result(
+        { id: urlAssetId },
+        () => "Asset published. ID:  " + urlAssetId,
+      );
     } catch (e) {
-      console.error("Error when publishing dataset from file: " + args[1]);
-      console.error(e);
+      out.fail(
+        "NODE_ERROR",
+        `Error when publishing dataset from file: ${args[1]} — ${errMsg(e)}`,
+        e,
+      );
       return;
     }
   }
@@ -397,8 +409,7 @@ export class Commands {
     try {
       algoAsset = JSON.parse(fs.readFileSync(args[1], "utf8"));
     } catch (e) {
-      console.error("Cannot read metadata from " + args[1]);
-      console.error(e);
+      out.fail("IO_ERROR", `Cannot read metadata from ${args[1]}`, e);
       return;
     }
     const encryptDDO = args[2] === "false" ? false : true;
@@ -419,20 +430,26 @@ export class Commands {
         algoAsset,
         this.oceanNodeUrl,
         this.config,
-        this.aquarius,
         encryptDDO,
       );
       // add some more checks
-      console.log("Algorithm published. DID:  " + algoDid);
+      out.result(
+        { did: algoDid },
+        () => "Algorithm published. DID:  " + algoDid,
+      );
     } catch (e) {
-      console.error("Error when publishing dataset from file: " + args[1]);
-      console.error(e);
+      out.fail(
+        "NODE_ERROR",
+        `Error when publishing algorithm from file: ${args[1]} — ${errMsg(e)}`,
+        e,
+      );
       return;
     }
   }
 
   public async editAsset(args: string[]) {
-    const asset = await this.aquarius.waitForIndexer(
+    const asset = await ProviderInstance.waitForIndexer(
+      this.oceanNodeUrl,
       args[1],
       null,
       null,
@@ -440,8 +457,9 @@ export class Commands {
       this.indexingParams.maxRetries,
     );
     if (!asset) {
-      console.error(
-        "Error fetching DDO " + args[1] + ".  Does this asset exists?",
+      out.fail(
+        "NOT_FOUND",
+        `Error fetching DDO ${args[1]}.  Does this asset exists?`,
       );
       return;
     }
@@ -450,8 +468,7 @@ export class Commands {
     try {
       updateJson = JSON.parse(fs.readFileSync(args[2], "utf8"));
     } catch (e) {
-      console.error("Cannot read metadata from " + args[2]);
-      console.error(e);
+      out.fail("IO_ERROR", `Cannot read metadata from ${args[2]}`, e);
       return;
     }
     // Get keys and values
@@ -467,15 +484,18 @@ export class Commands {
       this.signer,
       asset,
       this.oceanNodeUrl,
-      this.aquarius,
       encryptDDO,
     );
-    console.log("Asset updated. Tx: " + JSON.stringify(updateAssetTx, null, 2));
+    out.result(
+      updateAssetTx,
+      () => "Asset updated. Tx: " + JSON.stringify(updateAssetTx, null, 2),
+    );
   }
 
   public async getDDO(args: string[]) {
-    console.log("Resolving Asset with DID: " + args[1]);
-    const resolvedDDO = await this.aquarius.waitForIndexer(
+    out.info("Resolving Asset with DID: " + args[1]);
+    const resolvedDDO = await ProviderInstance.waitForIndexer(
+      this.oceanNodeUrl,
       args[1],
       null,
       null,
@@ -483,12 +503,16 @@ export class Commands {
       this.indexingParams.maxRetries,
     );
     if (!resolvedDDO) {
-      console.error(
+      out.fail(
+        "NOT_FOUND",
         "Error fetching Asset with DID: " +
           args[1] +
           ".  Does this asset exists?",
       );
-    } else console.log(util.inspect(resolvedDDO, false, null, true));
+      return;
+    }
+    out.result(resolvedDDO, renderDDO);
+    return resolvedDDO;
   }
 
   private async initializeProvider(
@@ -544,7 +568,8 @@ export class Commands {
 
   public async download(args: string[]) {
     const did = args[1];
-    const dataDdo = await this.aquarius.waitForIndexer(
+    const dataDdo = await ProviderInstance.waitForIndexer(
+      this.oceanNodeUrl,
       did,
       null,
       null,
@@ -552,7 +577,10 @@ export class Commands {
       this.indexingParams.maxRetries,
     );
     if (!dataDdo) {
-      console.error("Error fetching DDO " + did + ".  Does this asset exists?");
+      out.fail(
+        "NOT_FOUND",
+        `Error fetching DDO ${did}.  Does this asset exists?`,
+      );
       return;
     }
 
@@ -563,9 +591,7 @@ export class Commands {
     const serviceId = args[3] ? args[3] : ddoInstance.getServiceByIndex(0)?.id;
     const service = ddoInstance.getService(serviceId);
     if (!service) {
-      console.error(
-        chalk.red(`Service ID "${serviceId}" not found in DDO ${did}.`),
-      );
+      out.fail("NOT_FOUND", `Service ID "${serviceId}" not found in DDO ${did}.`);
       return;
     }
 
@@ -580,7 +606,7 @@ export class Commands {
         );
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        console.error(chalk.red("Error initializing Provider:"), message);
+        out.fail("NODE_ERROR", `Error initializing Provider: ${message}`, error);
         return;
       }
       try {
@@ -592,9 +618,10 @@ export class Commands {
         );
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        console.error(
-          chalk.red("Error getting Policy Server Object:"),
-          message,
+        out.fail(
+          "NODE_ERROR",
+          `Error getting Policy Server Object: ${message}`,
+          error,
         );
         return;
       }
@@ -625,13 +652,14 @@ export class Commands {
       );
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(chalk.red("Error ordering asset:"), message);
+      out.fail("TX_FAILED", `Error ordering asset: ${message}`, error);
       return;
     }
 
     if (!tx) {
-      console.error(
-        "Error ordering access for " + did + ".  Do you have enough tokens?",
+      out.fail(
+        "TX_FAILED",
+        `Error ordering access for ${did}.  Do you have enough tokens?`,
       );
       return;
     }
@@ -649,17 +677,21 @@ export class Commands {
     );
     try {
       const destPath = args[2] ? args[2] : ".";
+      let savedPath: string;
       if (typeof downloadResult === "string") {
         const { filename } = await downloadFile(downloadResult, destPath);
-        console.log("File downloaded successfully:", destPath + "/" + filename);
+        savedPath = destPath + "/" + filename;
       } else {
         const filename = downloadResult.filename || "file.out";
-        const filePath = path.join(destPath, filename);
-        fs.writeFileSync(filePath, Buffer.from(downloadResult.data));
-        console.log("File downloaded successfully:", filePath);
+        savedPath = path.join(destPath, filename);
+        fs.writeFileSync(savedPath, Buffer.from(downloadResult.data));
       }
+      out.result(
+        { did, serviceId, filePath: savedPath },
+        () => "File downloaded successfully: " + savedPath,
+      );
     } catch (e) {
-      console.log(`Download url dataset failed: ${e}`);
+      out.fail("IO_ERROR", `Download url dataset failed: ${errMsg(e)}`, e);
     }
   }
 
@@ -667,11 +699,19 @@ export class Commands {
     const resolved = await resolveComputeInputs(
       args[1],
       args[2],
-      this.aquarius,
       this.indexingParams,
       this.oceanNodeUrl,
     );
-    if (!resolved) return;
+    if (!resolved) {
+      // resolveComputeInputs logged the specific reason to stderr but returned null without
+      // recording a failure — record one here so the command is ok:false / exits non-zero
+      // instead of silently ok:true with data:null.
+      out.fail(
+        "NOT_FOUND",
+        "Could not resolve the compute dataset(s)/algorithm (an asset is not indexed, has no service, or the input is invalid). See the error above.",
+      );
+      return;
+    }
     const { assets, algo, ddos, algoDdo } = resolved;
     let { providerURI } = resolved;
 
@@ -715,7 +755,8 @@ export class Commands {
     );
 
     if (!computeEnvs || computeEnvs.length < 1) {
-      console.error(
+      out.fail(
+        "NODE_ERROR",
         "Error fetching compute environments. No compute environments available.",
       );
       return;
@@ -734,9 +775,9 @@ export class Commands {
       }
     }
     if (!computeEnv || !computeEnvID) {
-      console.error(
-        "Error fetching compute environment. No compute environment matches id: ",
-        computeEnvID,
+      out.fail(
+        "NOT_FOUND",
+        `Error fetching compute environment. No compute environment matches id: ${computeEnvID}`,
       );
       return;
     }
@@ -759,7 +800,8 @@ export class Commands {
         const expectedAlgoServiceId = algoServiceIdInput.trim();
         const matchAlgoSvc = ddoInstanceAlgo.getService(expectedAlgoServiceId);
         if (!matchAlgoSvc) {
-          console.error(
+          out.fail(
+            "NOT_FOUND",
             `Algorithm Service ID "${expectedAlgoServiceId}" not found in algo DDO ${algoDdo.id}. ` +
               "Provide a valid service.id from the algorithm asset or omit the argument to use the default (services[0]).",
           );
@@ -795,7 +837,8 @@ export class Commands {
         if (expectedServiceId) {
           const match = ddoInstanceDdo.getService(expectedServiceId);
           if (!match) {
-            console.error(
+            out.fail(
+              "NOT_FOUND",
               `Service ID "${expectedServiceId}" not found in dataset ${dataDdo.id}. ` +
                 "Ensure serviceIds[i] exists in the corresponding dataset services.",
             );
@@ -817,7 +860,8 @@ export class Commands {
         algoDdo as Asset,
       );
       if (!canStartCompute) {
-        console.error(
+        out.fail(
+          "INVALID_ARGUMENT",
           "Error Cannot start compute job using the datasets DIDs & algorithm DID provided",
         );
         return;
@@ -832,7 +876,8 @@ export class Commands {
 
     const maxJobDuration = Number(args[4]);
     if (!maxJobDuration) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error initializing Provider for the compute job using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -842,7 +887,8 @@ export class Commands {
       return;
     }
     if (maxJobDuration < 0) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error initializing Provider for the compute job using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -857,7 +903,8 @@ export class Commands {
     }
     const paymentToken = args[5];
     if (!paymentToken) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error initializing Provider for the compute job using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -870,7 +917,8 @@ export class Commands {
     // registered in the RPC registry (already checked above via ensureComputeChainsRegistered).
     const chainId = payChain;
     if (!Object.keys(computeEnv.fees).includes(chainId.toString())) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error starting paid compute using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -892,7 +940,8 @@ export class Commands {
       }
     }
     if (found === false) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error initializing Provider for the compute job using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -904,7 +953,8 @@ export class Commands {
     }
     const resources = args[6]; // resources object should be stringified in cli when calling initializeCompute
     if (!resources) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error initializing Provider for the compute job using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -937,7 +987,8 @@ export class Commands {
       !providerInitializeComputeJob ||
       "error" in providerInitializeComputeJob.algorithm
     ) {
-      console.error(
+      out.fail(
+        "NODE_ERROR",
         "Error initializing Provider for the compute job using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -945,8 +996,8 @@ export class Commands {
       );
       return;
     }
-    console.log(chalk.yellow("\n--- Payment Details ---"));
-    console.log(JSON.stringify(providerInitializeComputeJob, null, 2));
+    out.info(chalk.yellow("\n--- Payment Details ---"));
+    out.info(JSON.stringify(providerInitializeComputeJob, null, 2));
     // Kept for computePrefundedUnits(), which the startCompute action calls before the
     // payment prompt (one fresh Commands instance per invocation, methods run in turn).
     this.computeQuoteCtx = {
@@ -1014,10 +1065,8 @@ export class Commands {
 
     const status = await fetchStatus();
     if (!status) {
-      console.log(
-        chalk.yellow(
-          "Could not read node status to merge saved subsidy providers — using the node defaults.",
-        ),
+      out.warn(
+        "Could not read node status to merge saved subsidy providers — using the node defaults.",
       );
       return undefined;
     }
@@ -1032,7 +1081,7 @@ export class Commands {
     );
 
     if (merged.added.length) {
-      console.log(
+      out.info(
         chalk.cyan(
           `Adding saved subsidy provider(s) for chain ${paymentChainId}: ${merged.added.join(
             ", ",
@@ -1041,12 +1090,10 @@ export class Commands {
       );
     }
     if (merged.droppedByFilter.length) {
-      console.log(
-        chalk.yellow(
-          `Ignoring saved subsidy provider(s) the node does not advertise (its provider filter is on) on chain ${paymentChainId}: ${merged.droppedByFilter.join(
-            ", ",
-          )}.`,
-        ),
+      out.warn(
+        `Ignoring saved subsidy provider(s) the node does not advertise (its provider filter is on) on chain ${paymentChainId}: ${merged.droppedByFilter.join(
+          ", ",
+        )}.`,
       );
     }
     if (
@@ -1055,7 +1102,7 @@ export class Commands {
       merged.droppedByFilter.length === 0
     ) {
       // All enabled saved providers are already in the node's advertised set.
-      console.log(
+      out.info(
         chalk.gray(
           `Saved subsidy providers for chain ${paymentChainId} are already advertised by the node — using the node defaults.`,
         ),
@@ -1118,12 +1165,10 @@ export class Commands {
         p.lockUnits,
       );
     } catch (error) {
-      console.log(
-        chalk.yellow(
-          `Could not estimate the prepaid subsidy (${
-            (error as Error)?.message ?? error
-          }); assuming you fund the whole job.`,
-        ),
+      out.warn(
+        `Could not estimate the prepaid subsidy (${
+          (error as Error)?.message ?? error
+        }); assuming you fund the whole job.`,
       );
       return 0n;
     }
@@ -1140,11 +1185,19 @@ export class Commands {
     const resolved = await resolveComputeInputs(
       args[1],
       args[2],
-      this.aquarius,
       this.indexingParams,
       this.oceanNodeUrl,
     );
-    if (!resolved) return;
+    if (!resolved) {
+      // resolveComputeInputs logged the specific reason to stderr but returned null without
+      // recording a failure — record one here so the command is ok:false / exits non-zero
+      // instead of silently ok:true with data:null.
+      out.fail(
+        "NOT_FOUND",
+        "Could not resolve the compute dataset(s)/algorithm (an asset is not indexed, has no service, or the input is invalid). See the error above.",
+      );
+      return;
+    }
     const { assets, algo, ddos, algoDdo } = resolved;
     let { providerURI } = resolved;
 
@@ -1212,7 +1265,8 @@ export class Commands {
     );
 
     if (!computeEnvs || computeEnvs.length < 1) {
-      console.error(
+      out.fail(
+        "NODE_ERROR",
         "Error fetching compute environments. No compute environments available.",
       );
       return;
@@ -1231,9 +1285,9 @@ export class Commands {
       }
     }
     if (!computeEnv || !computeEnvID) {
-      console.error(
-        "Error fetching compute environment. No compute environment matches id: ",
-        computeEnvID,
+      out.fail(
+        "NOT_FOUND",
+        `Error fetching compute environment. No compute environment matches id: ${computeEnvID}`,
       );
       return;
     }
@@ -1259,7 +1313,8 @@ export class Commands {
         const expectedAlgoServiceId = algoServiceIdInput.trim();
         const matchAlgoSvc = ddoInstanceAlgo.getService(expectedAlgoServiceId);
         if (!matchAlgoSvc) {
-          console.error(
+          out.fail(
+            "NOT_FOUND",
             `Algorithm Service ID "${expectedAlgoServiceId}" not found in algo DDO ${algoDdo.id}. ` +
               "Provide a valid service.id from the algorithm asset or omit the argument to use the default (services[0]).",
           );
@@ -1269,7 +1324,8 @@ export class Commands {
       }
       algoServiceIndex = ddoInstanceAlgo.getServiceIndex(chosenAlgoServiceId);
       if (algoServiceIndex < 0) {
-        console.error(
+        out.fail(
+          "INVALID_ARGUMENT",
           `Could not resolve serviceIndex for algorithm serviceId ${chosenAlgoServiceId}`,
         );
         return;
@@ -1307,7 +1363,8 @@ export class Commands {
         if (expectedServiceId) {
           const match = ddoInstanceDdo.getService(expectedServiceId);
           if (!match) {
-            console.error(
+            out.fail(
+              "NOT_FOUND",
               `Service ID "${expectedServiceId}" not found in dataset ${dataDdo.id}. ` +
                 "Ensure serviceIds[i] exists in the corresponding dataset services.",
             );
@@ -1324,7 +1381,8 @@ export class Commands {
       const chosenServiceIndex =
         ddoInstanceDdo.getServiceIndex(chosenServiceId);
       if (chosenServiceIndex < 0) {
-        console.error(
+        out.fail(
+          "INVALID_ARGUMENT",
           `Could not resolve serviceIndex for dataset ${dataDdo.id} with serviceId ${chosenServiceId}`,
         );
         return;
@@ -1338,7 +1396,8 @@ export class Commands {
         algoDdo as Asset,
       );
       if (!canStartCompute) {
-        console.error(
+        out.fail(
+          "INVALID_ARGUMENT",
           "Error Cannot start compute job using the datasets DIDs & algorithm DID provided",
         );
         return;
@@ -1367,7 +1426,7 @@ export class Commands {
     // Only order DID-based algorithms; raw (fileObject) algorithms have no datatoken.
     if (algoDdo) {
       const algoCtx = await orderCtxFor(Number(getDdoChainId(algoDdo)));
-      console.log("Ordering algorithm: ", args[2]);
+      out.info("Ordering algorithm: " + args[2]);
       algo.transferTxId = await this.orderWithRetry(() =>
         handleComputeOrder(
           parsedProviderInitializeComputeJob?.algorithm,
@@ -1382,7 +1441,8 @@ export class Commands {
         ),
       );
       if (!algo.transferTxId) {
-        console.error(
+        out.fail(
+          "TX_FAILED",
           "Error ordering compute for algorithm with DID: " +
             args[2] +
             ".  Do you have enough tokens?",
@@ -1390,7 +1450,7 @@ export class Commands {
         return;
       }
     }
-    console.log("Ordering assets: ", args[1]);
+    out.info("Ordering assets: " + args[1]);
 
     // Only order DID-based datasets; raw (fileObject) assets keep their index
     // slot in `assets`/`ddos` but have no datatoken to order.
@@ -1414,9 +1474,10 @@ export class Commands {
         ),
       );
       if (!assets[i].transferTxId) {
-        console.error(
+        out.fail(
+          "TX_FAILED",
           "Error ordering dataset with DID: " +
-            assets[i] +
+            (assets[i].documentId || assets[i].fileObject?.type || "raw asset") +
             ".  Do you have enough tokens?",
         );
         return;
@@ -1425,7 +1486,8 @@ export class Commands {
     // payment check
     const maxJobDuration = Number(args[5]);
     if (!maxJobDuration) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error initializing Provider for the compute job using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -1435,7 +1497,8 @@ export class Commands {
       return;
     }
     if (maxJobDuration < 0) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error starting paid compute using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -1453,7 +1516,8 @@ export class Commands {
     const chainId = payChain;
     const paymentToken = args[6];
     if (!paymentToken) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error starting paid compute using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -1463,7 +1527,8 @@ export class Commands {
       return;
     }
     if (!Object.keys(computeEnv.fees).includes(chainId.toString())) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error starting paid compute using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -1485,7 +1550,8 @@ export class Commands {
       }
     }
     if (found === false) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error starting paid compute using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -1497,7 +1563,8 @@ export class Commands {
     }
     const resources = args[7]; // resources object should be stringified in cli when calling initializeCompute
     if (!resources) {
-      console.error(
+      out.fail(
+        "INVALID_ARGUMENT",
         "Error starting paid compute using dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -1514,7 +1581,7 @@ export class Commands {
       paymentSigner,
       payChain,
     );
-    console.log("Verifying payment...");
+    out.info("Verifying payment...");
     await new Promise((resolve) => setTimeout(resolve, 3000));
 
     // amountToDeposit and maxLockedAmount must be in the SAME unit: the lib compares
@@ -1556,7 +1623,7 @@ export class Commands {
           unitsToAmount(paymentSigner, paymentToken, units.toString()),
         ),
       );
-      console.log(
+      out.info(
         chalk.green(
           `Prepaid subsidy covers ${covered} of ${total}; you fund ${paymentAmountHuman}.`,
         ),
@@ -1574,7 +1641,8 @@ export class Commands {
       "10",
     );
     if (validationEscrow.isValid === false) {
-      console.error(
+      out.fail(
+        "INSUFFICIENT_FUNDS",
         "Error starting compute job dataset DID " +
           args[1] +
           " and algorithm DID " +
@@ -1613,7 +1681,7 @@ export class Commands {
         paymentToken,
         shortfallUnits.toString(),
       );
-      console.log(
+      out.info(
         chalk.yellow(
           `Escrow balance is short of your share of this job's cost — depositing ${shortfall}...`,
         ),
@@ -1638,12 +1706,11 @@ export class Commands {
         paymentToken,
         requiredUnits.toString(),
       );
-      console.error(
-        chalk.red(
-          `Escrow balance for token ${paymentToken} is below your share of this job's cost (${needed}) and the deposit did not go through. ` +
-            `Deposit manually and retry:\n` +
-            `  npm run cli depositEscrow ${paymentToken} ${needed}`,
-        ),
+      out.fail(
+        "INSUFFICIENT_FUNDS",
+        `Escrow balance for token ${paymentToken} is below your share of this job's cost (${needed}) and the deposit did not go through. ` +
+          `Deposit manually and retry:\n` +
+          `  npm run cli depositEscrow ${paymentToken} ${needed}`,
       );
       return;
     }
@@ -1653,7 +1720,7 @@ export class Commands {
       payeeAddress,
     );
     if (!authorizations || authorizations.length === 0) {
-      console.log(
+      out.info(
         chalk.yellow(
           "Escrow authorization for the compute node is missing after the funds check — authorizing explicitly...",
         ),
@@ -1677,30 +1744,29 @@ export class Commands {
       );
     }
     if (!authorizations || authorizations.length === 0) {
-      console.error(
-        chalk.red(
-          `Could not authorize the compute node ${payeeAddress} to lock escrow funds for token ${paymentToken}. ` +
-            `Authorize it manually and retry:\n` +
-            `  npm run cli authorizeEscrow ${paymentToken} ${payeeAddress} <maxLockedAmount> ${minLockSeconds} 10`,
-        ),
+      out.fail(
+        "TX_FAILED",
+        `Could not authorize the compute node ${payeeAddress} to lock escrow funds for token ${paymentToken}. ` +
+          `Authorize it manually and retry:\n` +
+          `  npm run cli authorizeEscrow ${paymentToken} ${payeeAddress} <maxLockedAmount> ${minLockSeconds} 10`,
       );
       return;
     }
 
-    console.log("Starting compute job using provider: ", providerURI);
+    out.info("Starting compute job using provider: " + providerURI);
 
     const additionalDatasets = assets.length > 1 ? assets.slice(1) : null;
     const describeAsset = (asset: ComputeAsset) =>
       asset.documentId || asset.fileObject?.type || "raw asset";
     if (assets.length > 0) {
-      console.log(
+      out.info(
         "Starting compute job on " +
           describeAsset(assets[0]) +
           " with additional datasets:" +
           (!additionalDatasets ? "none" : describeAsset(additionalDatasets[0])),
       );
     } else {
-      console.log(
+      out.info(
         "Starting compute job on " +
           algo.documentId +
           " with additional datasets:" +
@@ -1715,7 +1781,7 @@ export class Commands {
       try {
         output = JSON.parse(args[8]);
       } catch {
-        console.error(chalk.red("Compute output argument must be valid JSON"));
+        out.fail("INVALID_ARGUMENT", "Compute output argument must be valid JSON");
         return;
       }
     }
@@ -1743,15 +1809,18 @@ export class Commands {
       subsidyProviders,
     );
 
-    console.log("computeJobs: ", computeJobs);
-
     if (computeJobs && computeJobs[0]) {
-      const { jobId, payment } = computeJobs[0];
-      console.log("Compute started.  JobID: " + jobId);
-      console.log("Agreement ID: " + payment.lockTx);
+      const job = computeJobs[0];
+      const { jobId, payment } = job;
+      out.result(job, () =>
+        [
+          "Compute started.  JobID: " + jobId,
+          "Agreement ID: " + payment.lockTx,
+        ].join("\n"),
+      );
       return true;
     }
-    console.log("Error while starting the compute job: ", computeJobs);
+    out.fail("NODE_ERROR", "Error while starting the compute job.", computeJobs);
     return false;
   }
 
@@ -1759,11 +1828,19 @@ export class Commands {
     const resolved = await resolveComputeInputs(
       args[1],
       args[2],
-      this.aquarius,
       this.indexingParams,
       this.oceanNodeUrl,
     );
-    if (!resolved) return;
+    if (!resolved) {
+      // resolveComputeInputs logged the specific reason to stderr but returned null without
+      // recording a failure — record one here so the command is ok:false / exits non-zero
+      // instead of silently ok:true with data:null.
+      out.fail(
+        "NOT_FOUND",
+        "Could not resolve the compute dataset(s)/algorithm (an asset is not indexed, has no service, or the input is invalid). See the error above.",
+      );
+      return;
+    }
     const { assets, algo, ddos, algoDdo } = resolved;
     let { providerURI } = resolved;
 
@@ -1789,7 +1866,8 @@ export class Commands {
       this.oceanNodeUrl,
     );
     if (!computeEnvs || computeEnvs.length < 1) {
-      console.error(
+      out.fail(
+        "NODE_ERROR",
         "Error fetching compute environments. No compute environments available.",
       );
       return;
@@ -1809,9 +1887,9 @@ export class Commands {
     }
 
     if (!computeEnv || !computeEnvID) {
-      console.error(
-        "Error fetching free compute environment. No free compute environment matches id: ",
-        computeEnvID,
+      out.fail(
+        "NOT_FOUND",
+        `Error fetching free compute environment. No free compute environment matches id: ${computeEnvID}`,
       );
       return;
     }
@@ -1834,7 +1912,8 @@ export class Commands {
         const expectedAlgoServiceId = algoServiceIdInput.trim();
         const matchAlgoSvc = ddoInstanceAlgo.getService(expectedAlgoServiceId);
         if (!matchAlgoSvc) {
-          console.error(
+          out.fail(
+            "NOT_FOUND",
             `Algorithm Service ID "${expectedAlgoServiceId}" not found in algo DDO ${algoDdo.id}. ` +
               "Provide a valid service.id from the algorithm asset or omit the argument to use the default (services[0]).",
           );
@@ -1870,7 +1949,8 @@ export class Commands {
         if (expectedServiceId) {
           const match = ddoInstanceDdo.getService(expectedServiceId);
           if (!match) {
-            console.error(
+            out.fail(
+              "NOT_FOUND",
               `Service ID "${expectedServiceId}" not found in dataset ${dataDdo.id}. ` +
                 "Ensure serviceIds[i] exists in the corresponding dataset services.",
             );
@@ -1892,7 +1972,8 @@ export class Commands {
         algoDdo as Asset,
       );
       if (!canStartCompute) {
-        console.error(
+        out.fail(
+          "INVALID_ARGUMENT",
           "Error Cannot start compute job using the datasets DIDs & algorithm DID provided",
         );
         return;
@@ -1910,7 +1991,7 @@ export class Commands {
       try {
         output = JSON.parse(args[4]);
       } catch {
-        console.error(chalk.red("Compute output argument must be valid JSON"));
+        out.fail("INVALID_ARGUMENT", "Compute output argument must be valid JSON");
         return;
       }
     }
@@ -1935,10 +2016,10 @@ export class Commands {
     );
 
     if (computeJobs && computeJobs[0]) {
-      const { jobId } = computeJobs[0];
-      console.log("Compute started.  JobID: " + jobId);
+      const job = computeJobs[0];
+      out.result(job, () => "Compute started.  JobID: " + job.jobId);
     } else {
-      console.log("Error while starting the compute job: ", computeJobs);
+      out.fail("NODE_ERROR", "Error while starting the compute job.", computeJobs);
     }
   }
 
@@ -1952,7 +2033,20 @@ export class Commands {
       this.oceanNodeUrl,
       this.signer,
     );
-    console.log(jobStatus);
+    const jobs = (Array.isArray(jobStatus) ? jobStatus : [jobStatus]).filter(
+      Boolean,
+    ) as ComputeJob[];
+    out.info(`Stop requested for job ${jobId}.`);
+    // A nullish/empty reply means the node returned no job status — the stop was sent
+    // (a transport error would have thrown) but NOT acknowledged. Flag it so an empty
+    // jobs array isn't read as a confirmed stop.
+    if (jobs.length === 0) {
+      out.warn(
+        `Node returned no status for job ${jobId}; the stop was requested but not confirmed. Check with: getJobStatus ${jobId}`,
+      );
+    }
+    out.result(jobs, renderComputeJobs);
+    return jobs;
   }
 
   public async getComputeEnvironments(nodeUrlOverride?: string) {
@@ -1960,25 +2054,20 @@ export class Commands {
     const computeEnvs = await ProviderInstance.getComputeEnvironments(nodeUrl);
 
     if (!computeEnvs || computeEnvs.length < 1) {
-      console.error(
+      out.fail(
+        "NODE_ERROR",
         "Error fetching compute environments. No compute environments available.",
       );
       return;
     }
 
-    // Readable per-env summary of where each env accepts payment (fee chains + tokens),
-    // so a user can pick `--chainId` / `--paymentToken` for startCompute without reading
-    // the raw JSON below.
-    console.log(chalk.yellow("--- Payment options per environment ---"));
-    for (const env of computeEnvs) {
-      console.log(summarizeComputeEnvFees(env));
-      // Service-on-Demand host-port discovery (nodeHost / range / used / max),
-      // printed only for envs whose daemon advertises it.
-      const sod = summarizeServiceOnDemand(env);
-      if (sod) console.log(sod);
-    }
-
-    console.log("Existing compute environments: ", JSON.stringify(computeEnvs));
+    // Human mode renders a scannable per-env block (fees, resources+price, and the
+    // Service-on-Demand host-port summary); JSON mode returns the full env objects
+    // (including `serviceOnDemand`) via the envelope.
+    out.result(computeEnvs, (envs) =>
+      renderComputeEnvironments(envs, nodeUrl),
+    );
+    return computeEnvs;
   }
 
   /**
@@ -1998,12 +2087,12 @@ export class Commands {
     const tiers: ("free" | "paid")[] =
       params.mode === "both" ? ["free", "paid"] : [params.mode];
 
-    console.log(
+    out.info(
       chalk.cyan(
         `Searching the network for compute providers (seed ${seed.slice(0, 24)}…).`,
       ),
     );
-    console.log(
+    out.info(
       chalk.gray(
         `Requested: ${resourceList}. Tiers to search: ${
           tiers.length > 1 ? `${tiers.join(" and ")} (concurrently)` : tiers[0]
@@ -2011,7 +2100,7 @@ export class Commands {
           `until results appear.`,
       ),
     );
-    console.log(
+    out.info(
       chalk.yellow(
         "Tip: each result starts with a ready-to-run  setNodeEnv <node>|<env>  command — copy-paste " +
           "that whole line to select the node and compute env for your next compute command.",
@@ -2031,22 +2120,29 @@ export class Commands {
     // the underlying query. Override with SEARCH_TIMEOUT_MS.
     const timeout = Number(process.env.SEARCH_TIMEOUT_MS) || SEARCH_TIMEOUT_MS;
 
-    process.stdout.write(
-      chalk.cyan(
-        `\nSearching ${tiers.map((t) => t.toUpperCase()).join(" + ")}...`,
-      ),
-    );
+    // Progress spinner goes to stderr in JSON mode (and is skipped there) so stdout stays a
+    // clean JSON document; in human mode it writes inline to stdout as before.
+    if (!out.isJson()) {
+      process.stdout.write(
+        chalk.cyan(
+          `\nSearching ${tiers.map((t) => t.toUpperCase()).join(" + ")}...`,
+        ),
+      );
+    }
     // One shared heartbeat while any tier is in flight — the tiers run concurrently, so a
     // per-tier inline spinner would interleave into noise. Each tier prints its own completion
     // line (on a fresh line) as it finishes.
     const heartbeat = setInterval(() => {
-      process.stdout.write(chalk.gray("."));
+      if (!out.isJson()) process.stdout.write(chalk.gray("."));
     }, 3000);
 
     interface TierOutcome {
       tier: "free" | "paid";
       rows: ProviderEnvRow[];
       dimensions?: ComputeSearchDimensionResult[];
+      // Set when the tier's DHT lookup rejected/timed out (vs. genuinely returning no
+      // providers). Lets us tell a search failure apart from an empty search downstream.
+      failed?: string;
     }
 
     // Run every tier concurrently: they are independent DHT lookups on the same libp2p node, so
@@ -2062,7 +2158,7 @@ export class Commands {
           });
           const secs = ((Date.now() - started) / 1000).toFixed(0);
           const tierRows = buildRows(result.providers, tier, params);
-          console.log(
+          out.info(
             chalk.cyan(
               `\n  ${tier.toUpperCase()} done in ${secs}s (${result.providers.length} provider(s), ${tierRows.length} match(es))`,
             ),
@@ -2076,7 +2172,7 @@ export class Commands {
           const secs = ((Date.now() - started) / 1000).toFixed(0);
           const timedOut =
             error?.name === "TimeoutError" || error?.name === "AbortError";
-          console.log(
+          out.info(
             chalk.yellow(
               `\n  ${tier.toUpperCase()} ${
                 timedOut
@@ -2085,8 +2181,15 @@ export class Commands {
               }`,
             ),
           );
-          // A failed/timed-out tier just contributes no rows; the other tier still stands.
-          return { tier, rows: [] };
+          // A failed/timed-out tier contributes no rows, but we record WHY so the result
+          // can distinguish "the search failed" from "the search found nothing".
+          return {
+            tier,
+            rows: [],
+            failed: timedOut
+              ? `timed out after ${secs}s`
+              : `${error?.message || error || "unknown error"}`,
+          };
         }
       }),
     );
@@ -2105,6 +2208,28 @@ export class Commands {
       }
     }
 
+    // Distinguish a search failure from an empty search. When every requested tier's
+    // lookup failed there is no "no providers found" answer to report — emit an error.
+    // When only some failed, keep the surviving tier's results but record a warning so a
+    // JSON consumer doesn't read an incomplete list as the complete set.
+    // Test `!== undefined` (not truthiness): a tier that rejected with an empty message
+    // still failed and must not be dropped (which would mask an all-tiers-failed search).
+    const failedTiers = outcomes.filter((o) => o.failed !== undefined);
+    if (failedTiers.length === outcomes.length) {
+      out.fail(
+        "NODE_ERROR",
+        `Compute provider search failed on all requested tier(s): ${failedTiers
+          .map((t) => `${t.tier} (${t.failed})`)
+          .join("; ")}`,
+      );
+      return;
+    }
+    for (const t of failedTiers) {
+      out.warn(
+        `${t.tier.toUpperCase()} tier search failed (${t.failed}); results may be incomplete.`,
+      );
+    }
+
     // Drop everything that doesn't match the request (wrong chain, unaccepted token, or
     // resources that fall short — the DHT returns all of a matching node's envs), then apply the
     // optional price cap, then order.
@@ -2119,36 +2244,41 @@ export class Commands {
     rows = orderRows(rows, params.orderBy);
 
     if (droppedUnmatched > 0) {
-      console.log(
+      out.info(
         chalk.gray(
           `\nFiltered out ${droppedUnmatched} non-matching result(s) (wrong chain, unaccepted token, or insufficient resources).`,
         ),
       );
     }
     if (droppedByCap > 0) {
-      console.log(
+      out.info(
         chalk.gray(`Filtered out ${droppedByCap} result(s) over --max-price.`),
       );
     }
 
     if (rows.length === 0) {
-      console.log(chalk.yellow("\nNo matching compute providers found."));
+      out.info(chalk.yellow("\nNo matching compute providers found."));
       // Per-tier DHT breakdown when a tier found nothing at all; otherwise everything the
-      // search returned was filtered out by the criteria above.
-      for (const { tier, dimensions } of emptyTiers) {
-        printDimensionDiagnostics(tier, dimensions);
+      // search returned was filtered out by the criteria above. Human-only (prints directly).
+      if (!out.isJson()) {
+        for (const { tier, dimensions } of emptyTiers) {
+          printDimensionDiagnostics(tier, dimensions);
+        }
+        if (emptyTiers.length === 0 && built > 0) {
+          out.info(
+            chalk.yellow(
+              `All ${built} result(s) the search returned were filtered out by your chain/token/price/resource criteria — try relaxing them.`,
+            ),
+          );
+        }
       }
-      if (emptyTiers.length === 0 && built > 0) {
-        console.log(
-          chalk.yellow(
-            `All ${built} result(s) the search returned were filtered out by your chain/token/price/resource criteria — try relaxing them.`,
-          ),
-        );
-      }
+      out.result({ providers: [] });
       return;
     }
 
-    printRows(rows, params);
+    // Human mode prints the table; JSON mode carries the matched rows in the envelope.
+    if (!out.isJson()) printRows(rows, params);
+    out.result({ providers: rows });
   }
 
   public async computeStreamableLogs(args: string[]) {
@@ -2168,23 +2298,32 @@ export class Commands {
       );
 
       if (!logsResponse) {
-        console.error("Error fetching streamable logs. No logs available.");
+        out.result({ jobId, logs: null }, () =>
+          chalk.yellow("Error fetching streamable logs. No logs available."),
+        );
         return;
       }
 
       const text = await drainLogStream(logsResponse);
-      console.log("Streamable Logs:");
-      console.log(text);
+      out.result({ jobId, logs: text }, () =>
+        ["Streamable Logs:", text].join("\n"),
+      );
     } catch (error) {
       if (windowElapsed) {
-        console.error(
-          `No logs streamed for job ${jobId} within ${
-            LOGS_STREAM_WINDOW_MS / 1000
-          }s.`,
+        out.result({ jobId, logs: "" }, () =>
+          chalk.yellow(
+            `No logs streamed for job ${jobId} within ${
+              LOGS_STREAM_WINDOW_MS / 1000
+            }s.`,
+          ),
         );
         return;
       }
-      console.error("Error fetching streamable logs:", error);
+      out.fail(
+        "NODE_ERROR",
+        `Error fetching streamable logs: ${errMsg(error)}`,
+        error,
+      );
     } finally {
       clearTimeout(timer);
     }
@@ -2207,7 +2346,7 @@ export class Commands {
   ): Promise<boolean> {
     const youPay = payerShareHuman ?? String(costHuman);
     const sponsored = Number(youPay) < costHuman;
-    console.log(
+    out.info(
       chalk.yellow(
         `\n--- Payment Details ---\n` +
           `  estimated total cost: ${costHuman} (token ${token})\n` +
@@ -2220,14 +2359,15 @@ export class Commands {
       ),
     );
     if (accept) {
-      console.log(chalk.cyan("Auto-confirm enabled with --accept."));
+      out.info(chalk.cyan("Auto-confirm enabled with --accept."));
       return true;
     }
-    if (!process.stdin.isTTY) {
-      console.error(
-        chalk.red(
-          'Cannot prompt for confirmation (non-TTY). Use "--accept true" to skip.',
-        ),
+    // Never prompt when we cannot read an answer back (non-TTY) or when the result must
+    // stay a clean JSON document on stdout: require --accept instead.
+    if (!process.stdin.isTTY || out.isJson()) {
+      out.fail(
+        "CONFIRMATION_REQUIRED",
+        'Cannot prompt for confirmation (non-TTY or JSON output). Use "--accept true" to skip.',
       );
       return false;
     }
@@ -2238,7 +2378,7 @@ export class Commands {
     rl.close();
     const answer = confirmation.trim().toLowerCase();
     if (answer !== "y" && answer !== "yes") {
-      console.log(chalk.red("Service start canceled by user."));
+      out.fail("CANCELLED", "Service start canceled by user.");
       return false;
     }
     return true;
@@ -2321,57 +2461,69 @@ export class Commands {
     try {
       ({ templates, envs } = await this.fetchTemplateContext(nodeUrl, true));
     } catch (error) {
-      console.error(chalk.red("Error fetching service templates:"), error);
+      out.fail(
+        "NODE_ERROR",
+        `Error fetching service templates: ${errMsg(error)}`,
+        error,
+      );
       return;
     }
 
     if (templates.length < 1) {
-      console.log(
-        chalk.yellow("Node has no Service-on-Demand templates configured."),
+      // JSON mode: an empty but well-formed catalogue in the envelope. Human mode: the
+      // note, plus the legacy machine-parseable line when --raw is set (stdout only).
+      out.result(
+        {
+          templates: [],
+          shown: 0,
+          hiddenUnlisted: 0,
+          ...(opts.raw ? { rawTemplates: [] } : {}),
+        },
+        () => chalk.yellow("Node has no Service-on-Demand templates configured."),
       );
-      // Keep the machine-parseable line well-formed for scripts even when empty.
-      if (opts.raw) console.log("Service templates: []");
+      if (opts.raw && !out.isJson()) console.log("Service templates: []");
       return;
     }
 
-    // Render the human catalogue. A failure here must not swallow the --raw line below, which
-    // scripts rely on, so the raw record is printed last and regardless.
+    // Catalogue data (templates are the node's PUBLIC definitions — keys/schema only,
+    // no user secrets — so they go into the envelope verbatim). A render failure must
+    // not swallow the --raw line below, which scripts rely on.
     try {
       const access = await this.resolveEnvAccess(envs);
       const { shown, hiddenUnlisted } = selectTemplates(templates, opts);
-      for (const t of shown) {
-        // Environments this wallet is not allowed to use are not "compatible".
-        const compatible = findServiceEnvironments(envs, t)
+      // Environments this wallet is not allowed to use are not "compatible".
+      const items = shown.map((t) => ({
+        template: t,
+        compatible: findServiceEnvironments(envs, t)
           .filter((e) => access[e.id] !== "denied")
-          .map((e) => e.id);
-        const [title, ...rest] = templateSummaryLines(t, compatible);
-        console.log(`\n${chalk.bold(title)}`);
-        rest.forEach((line, i) => {
-          // The compatible-environments line is always last; colour it red when none, by
-          // position (not by matching display text, which a template's name could contain).
-          const isLast = i === rest.length - 1;
-          console.log(
-            isLast && compatible.length === 0 ? chalk.red(line) : line,
-          );
-        });
-      }
-      console.log(
-        `\n${shown.length} template(s) shown` +
-          (hiddenUnlisted
-            ? `, ${hiddenUnlisted} unlisted hidden (--all shows them)`
-            : "") +
-          ".",
-      );
-      console.log(
-        "Details: getServiceTemplate <id>   Start: startTemplate <id>   Save: saveTemplate <id>",
+          .map((e) => e.id),
+      }));
+      out.result(
+        {
+          templates: items.map(({ template, compatible }) => ({
+            ...template,
+            compatibleEnvironments: compatible,
+          })),
+          shown: items.length,
+          hiddenUnlisted,
+          // --raw contract: also expose the FULL (unfiltered) catalogue in JSON mode, matching
+          // the legacy human-only raw line, so a category filter doesn't hide the rest.
+          ...(opts.raw ? { rawTemplates: templates } : {}),
+        },
+        () => renderTemplatesCatalogue(items, hiddenUnlisted),
       );
     } catch (error) {
-      console.error(chalk.red("Error rendering service templates:"), error);
+      out.fail(
+        "NODE_ERROR",
+        `Error rendering service templates: ${errMsg(error)}`,
+        error,
+      );
     }
 
-    // Legacy machine-parseable line, opt-in because real catalogues are very large. Printed last
-    // and even when the rendering above failed.
-    if (opts.raw) {
+    // Legacy machine-parseable line, opt-in because real catalogues are very large. Human
+    // mode only — the JSON envelope already carries the full data. Printed even when the
+    // rendering above failed.
+    if (opts.raw && !out.isJson()) {
       console.log("Service templates: " + JSON.stringify(templates));
     }
   }
@@ -2385,11 +2537,13 @@ export class Commands {
     const { templates, envs } = await this.fetchTemplateContext(nodeUrl, true);
     const t = templates.find((x) => x.id === templateId);
     if (!t) {
-      throw new Error(
+      out.fail(
+        "NOT_FOUND",
         `Template "${templateId}" not found on the node. Available templates: ${
           templates.map((x) => x.id).join(", ") || "none"
         }.`,
       );
+      return;
     }
     const access = await this.resolveEnvAccess(envs);
     const envReasons = envs.map((e) => ({
@@ -2401,14 +2555,11 @@ export class Commands {
             ? "your address is not on this environment's access list"
             : templateMismatchReason(e, t),
     }));
-    const [title, ...rest] = templateDetailLines(t, envReasons, full);
-    console.log(`\n${chalk.bold(title)}`);
-    for (const line of rest) console.log(line);
-    const required = (t.userConfigurableEnvVars ?? [])
-      .filter((v) => v.required)
-      .map((v) => ` --set ${v.key}=<value>`)
-      .join("");
-    console.log(`\nStart it: startTemplate ${t.id}${required}`);
+    // The template is the node's public definition (schema only, no user secrets), so the
+    // whole object plus per-environment fit reasons goes into the JSON envelope verbatim.
+    out.result({ template: t, environments: envReasons }, () =>
+      renderTemplateDetail(t, envReasons, full),
+    );
   }
 
   public async startService(opts: {
@@ -2444,19 +2595,21 @@ export class Commands {
         this.oceanNodeUrl,
       );
       if (!envs || envs.length < 1) {
-        console.error(chalk.red("No compute environments available."));
+        out.fail("NODE_ERROR", "No compute environments available.");
         return;
       }
       const env = envs.find((e) => e.id === opts.envId);
       if (!env) {
-        console.error(
-          chalk.red(`No compute environment matches id: ${opts.envId}`),
+        out.fail(
+          "NOT_FOUND",
+          `No compute environment matches id: ${opts.envId}`,
         );
         return;
       }
       if (env.features?.services === false) {
-        console.error(
-          chalk.red(`Environment ${env.id} has services disabled.`),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Environment ${env.id} has services disabled.`,
         );
         return;
       }
@@ -2479,8 +2632,9 @@ export class Commands {
         );
         template = (templates ?? []).find((t) => t.id === opts.templateId);
         if (!template) {
-          console.error(
-            chalk.red(`Template "${opts.templateId}" not found on the node.`),
+          out.fail(
+            "NOT_FOUND",
+            `Template "${opts.templateId}" not found on the node.`,
           );
           return;
         }
@@ -2496,10 +2650,9 @@ export class Commands {
 
         const reason = templateMismatchReason(env, template);
         if (reason) {
-          console.error(
-            chalk.red(
-              `Environment ${env.id} does not satisfy template "${template.id}": ${reason}`,
-            ),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Environment ${env.id} does not satisfy template "${template.id}": ${reason}`,
           );
           return;
         }
@@ -2511,17 +2664,16 @@ export class Commands {
       const metadataProblem =
         metadata !== undefined ? serviceMetadataError(metadata) : undefined;
       if (metadataProblem) {
-        console.error(chalk.red(`Service metadata ${metadataProblem}`));
+        out.fail("INVALID_ARGUMENT", `Service metadata ${metadataProblem}`);
         return;
       }
 
       // Explicit flags override template values.
       image = opts.image || image;
       if (!image) {
-        console.error(
-          chalk.red(
-            "An image is required: pass --template <id> or --image <image>.",
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "An image is required: pass --template <id> or --image <image>.",
         );
         return;
       }
@@ -2531,8 +2683,9 @@ export class Commands {
         try {
           dockerfile = fs.readFileSync(opts.dockerfilePath, "utf8");
         } catch (e) {
-          console.error(
-            chalk.red(`Cannot read Dockerfile at ${opts.dockerfilePath}`),
+          out.fail(
+            "IO_ERROR",
+            `Cannot read Dockerfile at ${opts.dockerfilePath}`,
             e,
           );
           return;
@@ -2546,10 +2699,9 @@ export class Commands {
             fs.readFileSync(opts.additionalDockerFilesPath, "utf8"),
           );
         } catch (e) {
-          console.error(
-            chalk.red(
-              `Cannot read additional docker files JSON at ${opts.additionalDockerFilesPath}`,
-            ),
+          out.fail(
+            "IO_ERROR",
+            `Cannot read additional docker files JSON at ${opts.additionalDockerFilesPath}`,
             e,
           );
           return;
@@ -2558,10 +2710,9 @@ export class Commands {
 
       const specCount = [tag, checksum, dockerfile].filter(Boolean).length;
       if (specCount > 1) {
-        console.error(
-          chalk.red(
-            "Provide at most one of --tag, --checksum or --dockerfile.",
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Provide at most one of --tag, --checksum or --dockerfile.",
         );
         return;
       }
@@ -2582,10 +2733,11 @@ export class Commands {
         // after funding, when the start handler would 400.
         const portProblems = preflightServicePorts(ports, env.serviceOnDemand);
         if (portProblems.length > 0) {
-          console.error(chalk.red("Cannot pin the requested host port(s):"));
-          for (const m of portProblems) console.error(chalk.red(`  - ${m}`));
-          console.error(
-            "Discover free host ports with: npm run cli getComputeEnvironments",
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Cannot pin the requested host port(s): ${portProblems.join("; ")}. ` +
+              "Discover free host ports with: npm run cli getComputeEnvironments",
+            { portProblems },
           );
           return;
         }
@@ -2609,31 +2761,31 @@ export class Commands {
           }
           resources = parsed;
         } catch (e) {
-          console.error(
-            chalk.red(`Invalid --resources JSON: ${(e as Error).message}`),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Invalid --resources JSON: ${(e as Error).message}`,
           );
           return;
         }
       } else {
         resources = resolveServiceResources(template, env);
       }
-      console.log(`Requested resources: ${JSON.stringify(resources)}`);
+      out.info(`Requested resources: ${JSON.stringify(resources)}`);
       if (opts.outputBucketId) {
-        console.log(`Output bucket: ${opts.outputBucketId}`);
+        out.info(`Output bucket: ${opts.outputBucketId}`);
       }
 
       // 4. Duration
       if (!Number.isInteger(opts.duration) || opts.duration <= 0) {
-        console.error(
-          chalk.red("Duration must be a positive integer number of seconds."),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Duration must be a positive integer number of seconds.",
         );
         return;
       }
       if (opts.duration > 86400) {
-        console.log(
-          chalk.yellow(
-            `Warning: duration ${opts.duration}s exceeds the node's typical maxDurationSeconds (86400) — the node may clamp or reject it.`,
-          ),
+        out.warn(
+          `Warning: duration ${opts.duration}s exceeds the node's typical maxDurationSeconds (86400) — the node may clamp or reject it.`,
         );
       }
 
@@ -2647,10 +2799,9 @@ export class Commands {
         } catch {
           // Do NOT log the caught error: a JSON parse error quotes the surrounding file
           // content, which may be a secret (same reason readJsonSpecFile sanitizes it).
-          console.error(
-            chalk.red(
-              `Cannot read user-data file at ${opts.userDataFilePath} (not found or not valid JSON).`,
-            ),
+          out.fail(
+            "IO_ERROR",
+            `Cannot read user-data file at ${opts.userDataFilePath} (not found or not valid JSON).`,
           );
           return;
         }
@@ -2663,20 +2814,20 @@ export class Commands {
           template,
         );
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        // parseUserData's message is key-only (never echoes a value) — safe to surface.
+        out.fail("INVALID_ARGUMENT", (e as Error).message);
         return;
       }
       const userDataKeys = describeUserDataKeys(userData);
-      if (userDataKeys) console.log(`userData keys: ${userDataKeys}`);
+      if (userDataKeys) out.info(`userData keys: ${userDataKeys}`);
 
       // saveTemplate writes REPLACE_ME for required variables the user still has to fill in.
       const unfilled = findUnfilledPlaceholders(userData);
       if (unfilled.length) {
-        console.error(
-          chalk.red(
-            `Replace the ${USER_DATA_PLACEHOLDER} placeholder for: ${unfilled.join(", ")} ` +
-              "(edit the JSON file, or pass --user-data).",
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Replace the ${USER_DATA_PLACEHOLDER} placeholder for: ${unfilled.join(", ")} ` +
+            "(edit the JSON file, or pass --user-data).",
         );
         return;
       }
@@ -2690,10 +2841,9 @@ export class Commands {
         opts.duration,
       );
       if (cost === null) {
-        console.error(
-          chalk.red(
-            `Environment ${env.id} has no pricing for token ${opts.paymentToken} on chain ${chainIdNum}.`,
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Environment ${env.id} has no pricing for token ${opts.paymentToken} on chain ${chainIdNum}.`,
         );
         return;
       }
@@ -2774,21 +2924,24 @@ export class Commands {
       );
       const job = jobs?.[0];
       if (!job) {
-        console.error(chalk.red("Service start returned no job."), jobs);
+        out.fail("NODE_ERROR", "Service start returned no job.", jobs);
         return;
       }
 
-      // Always print the id first — polling may die but the user needs it.
-      console.log(chalk.green(`Service started. ServiceID: ${job.serviceId}`));
+      // Always surface the id first — polling may die but the user needs it.
+      out.info(chalk.green(`Service started. ServiceID: ${job.serviceId}`));
       if (job.payment?.cost !== undefined) {
-        console.log(`Node-computed cost: ${job.payment.cost}`);
+        out.info(`Node-computed cost: ${job.payment.cost}`);
       }
 
-      // 9. Wait for Running (unless --wait false)
+      // 9. Wait for Running (unless --wait false). The ServiceJob carries no secrets
+      // (no userData field), so it goes into the JSON envelope verbatim.
       if (opts.wait === false) {
-        console.log(
+        out.info(
           `Check later with: npm run cli getServiceStatus ${job.serviceId}`,
         );
+        // Started line already shown above; no renderer so human mode prints nothing more.
+        out.result(job);
         return job;
       }
 
@@ -2800,17 +2953,27 @@ export class Commands {
           ServiceStatusNumber.Running,
           (opts.timeout ?? 600) * 1000,
         );
-        printServiceJob(running);
+        out.result(running, (j) => renderServiceJob(j));
         return running;
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
-        console.log(
+        if (e instanceof ServicePollFailure) {
+          // The service reached a terminal FAILED state — a real failure, not a timeout.
+          // Surface the terminal job as data and mark the envelope ok:false.
+          out.result(e.job, (j) => renderServiceJob(j));
+          out.fail("NODE_ERROR", e.message, e);
+          return e.job;
+        }
+        // The service DID start (we hold a job id); polling just didn't reach Running in
+        // time. That is a warning, not a failure — keep the envelope ok with the job.
+        out.warn((e as Error).message);
+        out.info(
           `Check later with: npm run cli getServiceStatus ${job.serviceId}`,
         );
+        out.result(job);
         return job;
       }
     } catch (error) {
-      console.error(chalk.red("Error starting service:"), error);
+      out.fail("UNKNOWN", `Error starting service: ${errMsg(error)}`, error);
     }
   }
 
@@ -2852,15 +3015,20 @@ export class Commands {
       userData: opts.userData,
       envAccess: await this.resolveEnvAccess(envs),
     });
-    for (const line of templatePlanLines(resolved)) console.log(line);
-
+    // On a dry run the plan IS the result: emit it as the structured payload (variable
+    // keys only — templatePlanData never carries values) and render it in human mode.
     if (opts.dryRun) {
-      console.log(
-        chalk.yellow("Dry run: nothing was started and nothing was paid."),
+      out.result(templatePlanData(resolved), () =>
+        renderTemplatePlan(resolved, { dryRun: true }),
       );
       return;
     }
 
+    // Real start: show the plan as progress (stdout in human mode, stderr in JSON mode),
+    // then delegate to startService, which owns the result — it calls out.result(job) and
+    // prints the job in human mode. (We must NOT call out.result here too: it is once-per
+    // command.) The masked plan rides along as progress, the job is the structured result.
+    out.info(renderTemplatePlan(resolved));
     return this.startService({
       envId: resolved.env.id,
       duration: resolved.duration,
@@ -3065,39 +3233,23 @@ export class Commands {
       }
     }
 
-    console.log(
-      chalk.green(
-        `Saved template "${resolved.template.id}" to ${opts.outPath}`,
-      ),
-    );
-    if (dockerfileContent !== undefined) {
-      console.log(`Dockerfile written to ${dockerfilePath}`);
-    }
-    for (const note of resolved.notes) console.log(`Note: ${note}`);
-    if (resolved.missingRequired.length) {
-      console.log(
-        chalk.yellow(
-          `Edit before starting: replace ${USER_DATA_PLACEHOLDER} for ${resolved.missingRequired.join(", ")}`,
-        ),
-      );
-    }
     const optional = (resolved.template.userConfigurableEnvVars ?? [])
       .map((v) => v.key)
       .filter(
         (k) =>
           !(k in resolved.userData) && !resolved.missingRequired.includes(k),
       );
-    if (optional.length) {
-      console.log(
-        `Optional variables you can add under "userData": ${optional.join(", ")}`,
-      );
-    }
-    console.log(
-      chalk.yellow(
-        "The file may contain secrets (userData). Keep it out of version control.",
-      ),
-    );
-    console.log(`Start it with: startService --from-json ${opts.outPath}`);
+    // The saved FILE on disk legitimately contains userData values (0600, the user's own
+    // file). The JSON envelope must NOT: it reports only paths, notes and variable KEYS.
+    const savedInfo = {
+      templateId: resolved.template.id,
+      outPath: opts.outPath,
+      dockerfilePath: dockerfileContent !== undefined ? dockerfilePath : undefined,
+      notes: resolved.notes,
+      missingRequired: resolved.missingRequired,
+      optionalVariables: optional,
+    };
+    out.result(savedInfo, () => renderTemplateSaved(savedInfo));
     return opts.outPath;
   }
 
@@ -3113,7 +3265,7 @@ export class Commands {
       );
       if (!jobs || jobs.length < 1) {
         const who = await this.signer.getAddress();
-        console.log(
+        out.result([], () =>
           chalk.yellow(
             `No services found for ${who}${
               serviceId ? ` with id ${serviceId}` : ""
@@ -3122,10 +3274,16 @@ export class Commands {
         );
         return [];
       }
-      for (const job of jobs) printServiceJob(job, { verbose });
+      out.result(jobs, () =>
+        jobs.map((job) => renderServiceJob(job, { verbose })).join("\n"),
+      );
       return jobs;
     } catch (error) {
-      console.error(chalk.red("Error fetching service status:"), error);
+      out.fail(
+        "NODE_ERROR",
+        `Error fetching service status: ${errMsg(error)}`,
+        error,
+      );
       return [];
     }
   }
@@ -3151,18 +3309,25 @@ export class Commands {
           filters && Object.keys(filters).length
             ? ` (filters: ${JSON.stringify(filters)})`
             : "";
-        console.log(
-          chalk.yellow(`No services found on ${nodeUrl}${filterDesc}`),
+        out.result([], () =>
+          [
+            chalk.yellow(`No services found on ${nodeUrl}${filterDesc}`),
+            // Stable, machine-parseable line for tests/scripts (human mode).
+            "Services list: " + JSON.stringify(jobs ?? []),
+          ].join("\n"),
         );
-        console.log("Services list: " + JSON.stringify(jobs ?? []));
         return [];
       }
-      for (const job of jobs) printServiceJob(job as ServiceJob, { verbose });
-      // Stable, machine-parseable line for tests/scripts.
-      console.log("Services list: " + JSON.stringify(jobs));
+      out.result(jobs, () =>
+        [
+          ...jobs.map((job) => renderServiceJob(job as ServiceJob, { verbose })),
+          // Stable, machine-parseable line for tests/scripts (human mode).
+          "Services list: " + JSON.stringify(jobs),
+        ].join("\n"),
+      );
       return jobs;
     } catch (error) {
-      console.error(chalk.red("Error listing services:"), error);
+      out.fail("NODE_ERROR", `Error listing services: ${errMsg(error)}`, error);
       return [];
     }
   }
@@ -3183,21 +3348,26 @@ export class Commands {
         controller.signal,
       );
       if (!stream) {
-        console.log(chalk.yellow(`No logs available for service ${serviceId}`));
+        out.result({ serviceId, logs: null }, () =>
+          chalk.yellow(`No logs available for service ${serviceId}`),
+        );
         return;
       }
       const text = await drainLogStream(stream);
       if (text.trim().length === 0) {
-        console.log(chalk.yellow(`No logs available for service ${serviceId}`));
+        out.result({ serviceId, logs: "" }, () =>
+          chalk.yellow(`No logs available for service ${serviceId}`),
+        );
         return;
       }
-      console.log("Service Logs:");
-      console.log(text);
+      out.result({ serviceId, logs: text }, () =>
+        ["Service Logs:", text].join("\n"),
+      );
     } catch (error) {
       // Our own deadline firing before anything arrived is not a failure: a
       // container that has produced no output keeps the stream open and silent.
       if (windowElapsed) {
-        console.log(
+        out.result({ serviceId, logs: "" }, () =>
           chalk.yellow(
             `No logs available for service ${serviceId} (nothing streamed within ${
               LOGS_STREAM_WINDOW_MS / 1000
@@ -3206,7 +3376,11 @@ export class Commands {
         );
         return;
       }
-      console.error(chalk.red("Error fetching service logs:"), error);
+      out.fail(
+        "NODE_ERROR",
+        `Error fetching service logs: ${errMsg(error)}`,
+        error,
+      );
     } finally {
       clearTimeout(timer);
     }
@@ -3221,8 +3395,9 @@ export class Commands {
   ): Promise<ServiceJob | undefined> {
     try {
       if (!Number.isInteger(additionalDuration) || additionalDuration <= 0) {
-        console.error(
-          chalk.red("additionalDuration must be a positive integer (seconds)."),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "additionalDuration must be a positive integer (seconds).",
         );
         return;
       }
@@ -3235,17 +3410,16 @@ export class Commands {
       );
       const job = (jobs ?? []).find((j) => j.serviceId === serviceId);
       if (!job) {
-        console.error(chalk.red(`Service ${serviceId} not found.`));
+        out.fail("NOT_FOUND", `Service ${serviceId} not found.`);
         return;
       }
       if (isTerminal(job.status)) {
-        console.error(
-          chalk.red(
-            `Service ${serviceId} is ${statusLabel(
-              job.status,
-              job.statusText,
-            )} (${job.status}) — nothing to extend.`,
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Service ${serviceId} is ${statusLabel(
+            job.status,
+            job.statusText,
+          )} (${job.status}) — nothing to extend.`,
         );
         return;
       }
@@ -3254,10 +3428,9 @@ export class Commands {
       const chainIdNum = Number(chainId);
       const token = paymentToken || job.payment?.token;
       if (!token) {
-        console.error(
-          chalk.red(
-            "No payment token: pass one explicitly (the job has no stored token).",
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "No payment token: pass one explicitly (the job has no stored token).",
         );
         return;
       }
@@ -3265,10 +3438,8 @@ export class Commands {
         job.payment?.chainId !== undefined &&
         Number(job.payment.chainId) !== chainIdNum
       ) {
-        console.log(
-          chalk.yellow(
-            `Warning: job was paid on chain ${job.payment.chainId} but the signer is on ${chainIdNum}; the environment must price on this chain.`,
-          ),
+        out.warn(
+          `Warning: job was paid on chain ${job.payment.chainId} but the signer is on ${chainIdNum}; the environment must price on this chain.`,
         );
       }
 
@@ -3279,10 +3450,9 @@ export class Commands {
       );
       const env = (envs ?? []).find((e) => e.id === job.environment);
       if (!env) {
-        console.error(
-          chalk.red(
-            `Environment ${job.environment} for this service was not found on the node.`,
-          ),
+        out.fail(
+          "NOT_FOUND",
+          `Environment ${job.environment} for this service was not found on the node.`,
         );
         return;
       }
@@ -3318,10 +3488,9 @@ export class Commands {
         );
       }
       if (cost === null) {
-        console.error(
-          chalk.red(
-            `Could not estimate extend cost for token ${token} on chain ${chainIdNum}.`,
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Could not estimate extend cost for token ${token} on chain ${chainIdNum}.`,
         );
         return;
       }
@@ -3393,19 +3562,21 @@ export class Commands {
       );
       const newJob = extended?.[0];
       if (!newJob) {
-        console.error(chalk.red("Extend returned no job."), extended);
+        out.fail("NODE_ERROR", "Extend returned no job.", extended);
         return;
       }
 
       // 6. Report
-      console.log(chalk.green(`Service ${serviceId} extended.`));
-      console.log(
-        `  expiry: ${formatExpiry(oldExpiry)} → ${formatExpiry(newJob.expiresAt)}`,
+      out.result(newJob, () =>
+        [
+          chalk.green(`Service ${serviceId} extended.`),
+          `  expiry: ${formatExpiry(oldExpiry)} → ${formatExpiry(newJob.expiresAt)}`,
+          `  extendPayments: ${newJob.extendPayments?.length ?? 0}`,
+        ].join("\n"),
       );
-      console.log(`  extendPayments: ${newJob.extendPayments?.length ?? 0}`);
       return newJob;
     } catch (error) {
-      console.error(chalk.red("Error extending service:"), error);
+      out.fail("UNKNOWN", `Error extending service: ${errMsg(error)}`, error);
     }
   }
 
@@ -3424,7 +3595,7 @@ export class Commands {
       );
       const job = (jobs ?? []).find((j) => j.serviceId === serviceId);
       if (!job) {
-        console.error(chalk.red(`Service ${serviceId} not found.`));
+        out.fail("NOT_FOUND", `Service ${serviceId} not found.`);
         return;
       }
       const oldContainerId = job.containerId;
@@ -3440,16 +3611,15 @@ export class Commands {
       );
       const newJob = restarted?.[0];
       if (!newJob) {
-        console.error(chalk.red("Restart returned no job."), restarted);
+        out.fail("NODE_ERROR", "Restart returned no job.", restarted);
         return;
       }
-      console.log(chalk.green(`Service ${serviceId} restarting...`));
+      out.info(chalk.green(`Service ${serviceId} restarting...`));
 
       // 3. Wait for the NEW container to reach Running
       if (wait === false) {
-        console.log(
-          `Check later with: npm run cli getServiceStatus ${serviceId}`,
-        );
+        out.info(`Check later with: npm run cli getServiceStatus ${serviceId}`);
+        out.result(newJob);
         return newJob;
       }
       try {
@@ -3461,17 +3631,24 @@ export class Commands {
           (timeout ?? 600) * 1000,
           oldContainerId,
         );
-        printServiceJob(running);
+        out.result(running, (j) => renderServiceJob(j));
         return running;
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
-        console.log(
-          `Check later with: npm run cli getServiceStatus ${serviceId}`,
-        );
+        if (e instanceof ServicePollFailure) {
+          // Terminal FAILED state after an accepted restart — a real failure.
+          out.result(e.job, (j) => renderServiceJob(j));
+          out.fail("NODE_ERROR", e.message, e);
+          return e.job;
+        }
+        // The restart was accepted (we hold the new job); polling just didn't reach
+        // Running in time — a warning, not a failure.
+        out.warn((e as Error).message);
+        out.info(`Check later with: npm run cli getServiceStatus ${serviceId}`);
+        out.result(newJob);
         return newJob;
       }
     } catch (error) {
-      console.error(chalk.red("Error restarting service:"), error);
+      out.fail("UNKNOWN", `Error restarting service: ${errMsg(error)}`, error);
     }
   }
 
@@ -3485,10 +3662,10 @@ export class Commands {
       );
       const job = jobs?.[0];
       if (!job) {
-        console.error(chalk.red("Stop returned no job."), jobs);
+        out.fail("NODE_ERROR", "Stop returned no job.", jobs);
         return;
       }
-      console.log(
+      out.result(job, () =>
         chalk.green(
           `Service ${serviceId} stopped — status ${statusLabel(
             job.status,
@@ -3498,12 +3675,13 @@ export class Commands {
       );
       return job;
     } catch (error) {
-      console.error(chalk.red("Error stopping service:"), error);
+      out.fail("UNKNOWN", `Error stopping service: ${errMsg(error)}`, error);
     }
   }
 
   public async allowAlgo(args: string[]) {
-    const asset = await this.aquarius.waitForIndexer(
+    const asset = await ProviderInstance.waitForIndexer(
+      this.oceanNodeUrl,
       args[1],
       null,
       null,
@@ -3512,8 +3690,9 @@ export class Commands {
     );
 
     if (!asset) {
-      console.error(
-        "Error fetching DDO " + args[1] + ".  Does this asset exists?",
+      out.fail(
+        "NOT_FOUND",
+        `Error fetching DDO ${args[1]}.  Does this asset exists?`,
       );
       return;
     }
@@ -3522,21 +3701,22 @@ export class Commands {
     const ddoInstance = DDOManager.getDDOClass(asset);
     const computeService = ddoInstance.getServiceByIndex(0);
     if (!isDdoOwner(asset, await this.signer.getAddress())) {
-      console.error(
+      out.fail(
+        "NOT_OWNER",
         "You are not the owner of this asset, and there for you cannot update it.",
       );
       return;
     }
 
     if (!isComputeService(computeService)) {
-      console.error(
-        "Error getting computeService for " +
-          args[1] +
-          ".  Does this asset has an computeService?",
+      out.fail(
+        "INVALID_ARGUMENT",
+        `Error getting computeService for ${args[1]}.  Does this asset has an computeService?`,
       );
       return;
     }
-    const algoAsset = await this.aquarius.waitForIndexer(
+    const algoAsset = await ProviderInstance.waitForIndexer(
+      this.oceanNodeUrl,
       args[2],
       null,
       null,
@@ -3544,8 +3724,9 @@ export class Commands {
       this.indexingParams.maxRetries,
     );
     if (!algoAsset) {
-      console.error(
-        "Error fetching DDO " + args[2] + ".  Does this asset exists?",
+      out.fail(
+        "NOT_FOUND",
+        `Error fetching DDO ${args[2]}.  Does this asset exists?`,
       );
       return;
     }
@@ -3562,7 +3743,7 @@ export class Commands {
         true,
       );
     } catch (e) {
-      console.error("Error checking algo files: ", e);
+      out.fail("NODE_ERROR", `Error checking algo files: ${errMsg(e)}`, e);
       return;
     }
 
@@ -3580,7 +3761,7 @@ export class Commands {
     try {
       addTrustedAlgorithm(computeService, trustedAlgorithm);
     } catch (e) {
-      console.error("Error adding trusted algorithm: ", e);
+      out.fail("UNKNOWN", `Error adding trusted algorithm: ${errMsg(e)}`, e);
       return;
     }
     try {
@@ -3588,18 +3769,21 @@ export class Commands {
         this.signer,
         asset,
         this.oceanNodeUrl,
-        this.aquarius,
         encryptDDO,
       );
-      console.log("Successfully updated asset metadata: " + txid);
+      out.result(
+        { did: args[1], algoDid: args[2], txid },
+        () => "Successfully updated asset metadata: " + txid,
+      );
     } catch (e) {
-      console.error("Error updating asset metadata: ", e);
+      out.fail("TX_FAILED", `Error updating asset metadata: ${errMsg(e)}`, e);
       return;
     }
   }
 
   public async disallowAlgo(args: string[]) {
-    const asset = await this.aquarius.waitForIndexer(
+    const asset = await ProviderInstance.waitForIndexer(
+      this.oceanNodeUrl,
       args[1],
       null,
       null,
@@ -3657,7 +3841,6 @@ export class Commands {
       this.signer,
       asset,
       this.oceanNodeUrl,
-      this.aquarius,
       encryptDDO,
     );
     console.log("Asset updated " + txid);
@@ -3677,8 +3860,12 @@ export class Commands {
       this.signer,
       jobId,
       null,
-    )) as ComputeJob;
-    console.log(util.inspect(jobStatus, false, null, true));
+    )) as ComputeJob | ComputeJob[];
+    const jobs = (
+      Array.isArray(jobStatus) ? jobStatus : [jobStatus]
+    ).filter(Boolean) as ComputeJob[];
+    out.result(jobs, renderComputeJobs);
+    return jobs;
   }
 
   public async downloadJobResults(args: string[]) {
@@ -3697,9 +3884,16 @@ export class Commands {
       const filename = `file_${args[2]}.out`;
       const filePath = path.join(destPath, filename);
       fs.writeFileSync(filePath, Buffer.concat(chunks));
-      console.log("File downloaded successfully:", filePath);
+      out.result(
+        { jobId: args[1], index: Number(args[2]), filePath },
+        () => "File downloaded successfully: " + filePath,
+      );
     } catch (e) {
-      console.log(`Download compute result failed: ${e}`);
+      out.fail(
+        "NODE_ERROR",
+        `Download compute result failed: ${errMsg(e)}`,
+        e,
+      );
     }
   }
 
@@ -3712,10 +3906,9 @@ export class Commands {
       const tokenAddress =
         tokenOverride || getConfigFor(chainId)?.oceanTokenAddress;
       if (!tokenAddress) {
-        console.error(
-          chalk.red(
-            `No Ocean token address configured for chain ${chainId}. Pass --token <address> to mint on this chain.`,
-          ),
+        out.fail(
+          "CHAIN_NOT_CONFIGURED",
+          `No Ocean token address configured for chain ${chainId}. Pass --token <address> to mint on this chain.`,
         );
         return;
       }
@@ -3743,26 +3936,146 @@ export class Commands {
         await this.signer.getAddress(),
         await amountToUnits(null, null, "1000", 18),
       );
+      const to = await this.signer.getAddress();
       const tx = await sendTx(
         estGasPublisher,
         this.signer,
         1,
         tokenContract.mint,
-        await this.signer.getAddress(),
+        to,
         amountToUnits(null, null, "1000", 18),
       );
       await tx.wait();
+      out.result(
+        { token: tokenAddress, to, amount: "1000", chainId, txHash: tx.hash },
+        () =>
+          chalk.green(
+            `Minted 1000 Ocean tokens to ${to} (token ${tokenAddress}, tx ${tx.hash}).`,
+          ),
+      );
     } catch (error) {
-      console.error("Error minting Ocean tokens:", error);
+      out.fail(
+        "TX_FAILED",
+        `Error minting Ocean tokens: ${errMsg(error)}`,
+        error,
+      );
     }
   }
 
-  public async generateAuthToken() {
+  public async generateAuthToken(rawOptions: AuthTokenCliOptions = {}) {
+    // Read the node's policy first (same status call the lib's OJ-03 challenge
+    // uses) so we can clamp the default lifetime to the node's cap and give a
+    // precise error up front. Best-effort: a node that is briefly unreachable
+    // or predates scoped tokens just yields no cap, and the mint call below
+    // still surfaces any hard failure.
+    let policy: AuthTokenPolicy | undefined;
+    try {
+      policy = await ProviderInstance.getNodeAuthTokenPolicy(this.oceanNodeUrl);
+    } catch {
+      policy = undefined;
+    }
+
+    const options = parseAuthTokenOptions(rawOptions, policy?.maxTokenLifetime);
+
+    // Warnings go to stderr so the token stays the only thing on stdout
+    // (`generateAuthToken | …` stays parseable). out.warn → stderr in human mode,
+    // and into the JSON envelope's warnings[].
+    if (options.audience === UNRESTRICTED_AUDIENCE) {
+      out.warn(
+        "Warning: minting an UNRESTRICTED token (audience 'any') — it is a reusable, network-wide bearer. Use HTTPS/Noise and a short lifetime.",
+      );
+    }
+    if (options.allowUnverifiedIssuer) {
+      out.warn(
+        "Warning: node-identity verification (OJ-03) disabled via --allow-unverified-issuer — the token may be issued to a spoofed or MITM node. Only use this against a node that predates OJ-03, over a trusted channel.",
+      );
+    }
+
     const authToken = await ProviderInstance.generateAuthToken(
       this.signer,
       this.oceanNodeUrl,
+      options,
     );
-    console.log(`Auth token successfully generated: ${authToken}`);
+    // The token is the result: human mode prints ONLY the token to stdout (so
+    // `generateAuthToken | …` stays parseable); the summary goes to stderr. JSON mode
+    // carries the token plus its decoded summary in the envelope's `data`.
+    const summary = this.printAuthTokenSummary(authToken, options);
+    out.result({ token: authToken, ...summary }, () => authToken);
+  }
+
+  /**
+   * Print a short, human-readable summary (expiry / audience / scope) of a freshly
+   * minted token to STDERR (stdout carries only the token), and return the same
+   * fields as a structured object for the JSON envelope. Best-effort: a decode
+   * failure prints nothing and returns {}.
+   */
+  private printAuthTokenSummary(
+    token: string,
+    options: AuthTokenOptions,
+  ): {
+    validUntil?: number;
+    validUntilISO?: string;
+    audience?: string[] | "any";
+    scope?: string[] | "any";
+  } {
+    try {
+      const claims = decodeJwt(token);
+      const summary: {
+        validUntil?: number;
+        validUntilISO?: string;
+        audience?: string[] | "any";
+        scope?: string[] | "any";
+      } = {};
+      const validUntil = claims?.validUntil ?? options.validUntil;
+      if (Number.isFinite(validUntil) && Math.abs(validUntil) <= 8.64e15) {
+        summary.validUntil = validUntil;
+        summary.validUntilISO = new Date(validUntil).toISOString();
+        console.error(
+          `  Valid until: ${new Date(validUntil).toISOString()} (${validUntil})`,
+        );
+      }
+      if (options.audience === UNRESTRICTED_AUDIENCE) {
+        summary.audience = "any";
+        console.error("  Audience: any (unrestricted — reusable at any node)");
+      } else {
+        const audience =
+          claims?.audience ??
+          (Array.isArray(options.audience) ? options.audience : undefined);
+        summary.audience = audience?.length ? audience : [];
+        console.error(
+          `  Audience: ${
+            audience?.length ? audience.join(", ") : "this node (node-scoped)"
+          }`,
+        );
+      }
+      const scope = claims?.scope ?? options.scope;
+      summary.scope = scope?.length ? scope : "any";
+      console.error(
+        `  Scope: ${scope?.length ? scope.join(", ") : "any command"}`,
+      );
+      return summary;
+    } catch {
+      // decoding is best-effort; the full token is already the result.
+      return {};
+    }
+  }
+
+  public async getNodeAuthTokenPolicy() {
+    const policy = await ProviderInstance.getNodeAuthTokenPolicy(
+      this.oceanNodeUrl,
+    );
+    if (!policy) {
+      out.result({ policy: null }, () =>
+        "This node did not report an auth-token policy (it may predate scoped auth tokens).",
+      );
+      return;
+    }
+    out.result(policy, () =>
+      [
+        `Auth-token policy for ${this.oceanNodeUrl}:`,
+        JSON.stringify(policy, null, 2),
+      ].join("\n"),
+    );
   }
 
   public async invalidateAuthToken(args: string[]) {
@@ -3773,38 +4086,53 @@ export class Commands {
       this.oceanNodeUrl,
     );
     if (!result.success) {
-      console.log("Auth token could not be invalidated");
+      out.fail("NODE_ERROR", "Auth token could not be invalidated");
       return;
     }
 
-    console.log(`Auth token successfully invalidated`);
+    out.result({ success: true }, () => "Auth token successfully invalidated");
   }
 
-  public async getEscrowBalance(token: string): Promise<number> {
+  // Read the signer's available escrow funds for a token (no output). Shared by the
+  // getUserFundsEscrow command and the withdraw pre-check, so neither double-emits.
+  private async fetchEscrowBalance(token: string): Promise<number> {
     const chainId = Number(this.config.chainId);
     const escrow = new EscrowContract(
       getAddress(requireAddress(chainId, "escrow", "Escrow")),
       this.signer,
       chainId,
     );
+    const balance = await escrow.getUserFunds(
+      await this.signer.getAddress(),
+      token,
+    );
+    const decimals = await getTokenDecimals(this.signer, token);
+    const amount = await unitsToAmount(
+      this.signer,
+      token,
+      balance.available,
+      decimals,
+    );
+    return Number(amount);
+  }
 
+  public async getEscrowBalance(token: string): Promise<number | undefined> {
     try {
-      const balance = await escrow.getUserFunds(
-        await this.signer.getAddress(),
-        token,
+      const amount = await this.fetchEscrowBalance(token);
+      out.result(
+        { token, available: amount },
+        () => `Escrow user funds for token ${token}: ${amount}`,
       );
-      const decimals = await getTokenDecimals(this.signer, token);
-      const available = balance.available;
-      const amount = await unitsToAmount(
-        this.signer,
-        token,
-        available,
-        decimals,
-      );
-      console.log(`Escrow user funds for token ${token}: ${amount}`);
-      return Number(amount);
+      return amount;
     } catch (error) {
-      console.error("Error getting escrow balance:", error);
+      out.fail(
+        "NODE_ERROR",
+        `Error getting escrow balance: ${errMsg(error)}`,
+        error,
+      );
+      // Honest return type: on failure there is no balance. (The sole caller ignores the
+      // return and relies on out.fail; never claim a number we don't have.)
+      return undefined;
     }
   }
 
@@ -3819,15 +4147,21 @@ export class Commands {
       chainId,
     );
 
-    const balance = await this.getEscrowBalance(token);
+    const balance = await this.fetchEscrowBalance(token);
     if (balance < Number(amount)) {
-      console.error(`Insufficient balance in escrow for token ${token}`);
+      out.fail(
+        "INSUFFICIENT_FUNDS",
+        `Insufficient balance in escrow for token ${token} (available ${balance}, requested ${amount}).`,
+      );
       return;
     }
 
     const withdrawTx = await escrow.withdraw([token], [amount]);
     await withdrawTx.wait();
-    console.log(`Successfully withdrawn ${amount} ${token} from escrow`);
+    out.result(
+      { token, amount, txHash: withdrawTx.hash },
+      () => `Successfully withdrawn ${amount} ${token} from escrow`,
+    );
   }
 
   public async depositToEscrow(
@@ -3852,20 +4186,24 @@ export class Commands {
         chainId,
       );
 
-      console.log("Approving token transfer...");
+      out.info("Approving token transfer...");
       const approveTx = await tokenContract.approve(
         escrowAddress,
         amountInUnits,
       );
       await approveTx.wait();
-      console.log(`Successfully approved ${amount} ${token} to escrow`);
+      out.info(`Successfully approved ${amount} ${token} to escrow`);
 
-      console.log("Depositing to escrow...");
+      out.info("Depositing to escrow...");
       const depositTx = await escrow.deposit(token, amount);
       await depositTx.wait();
+      out.result(
+        { token, amount, chainId, txHash: depositTx.hash },
+        () => chalk.green("Deposit successful"),
+      );
       return true;
     } catch (error) {
-      console.error("Error depositing to escrow:", error);
+      out.fail("TX_FAILED", `Error depositing to escrow: ${errMsg(error)}`, error);
       return false;
     }
   }
@@ -3892,8 +4230,9 @@ export class Commands {
       ];
       for (const [name, value] of limits) {
         if (!(Number(value) > 0)) {
-          console.error(
-            chalk.red(`${name} must be a positive number (got "${value}").`),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `${name} must be a positive number (got "${value}").`,
           );
           return false;
         }
@@ -3905,10 +4244,9 @@ export class Commands {
       let expiry = "0";
       if (expiryTimestamp !== undefined && expiryTimestamp !== "") {
         if (!/^\d+$/.test(expiryTimestamp.trim())) {
-          console.error(
-            chalk.red(
-              `expiryTimestamp must be a non-negative unix timestamp in seconds (got "${expiryTimestamp}"). Use 0 for indefinite.`,
-            ),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `expiryTimestamp must be a non-negative unix timestamp in seconds (got "${expiryTimestamp}"). Use 0 for indefinite.`,
           );
           return false;
         }
@@ -3940,7 +4278,7 @@ export class Commands {
           ? `expiry ${expiry}`
           : `expiry ${expiry} (${expiryDate.toISOString()})`;
       }
-      console.log(`Authorizing payee... (${expiryNote})`);
+      out.info(`Authorizing payee... (${expiryNote})`);
       const authorizeTx = await escrow.authorize(
         getAddress(token),
         getAddress(payee),
@@ -3950,11 +4288,25 @@ export class Commands {
         expiry,
       );
       await authorizeTx.wait();
-      console.log(`Successfully authorized payee ${payee} for token ${token}`);
-
+      out.result(
+        {
+          token,
+          payee,
+          maxLockedAmount,
+          maxLockSeconds,
+          maxLockCounts,
+          expiry,
+          txHash: authorizeTx.hash,
+        },
+        () =>
+          [
+            `Successfully authorized payee ${payee} for token ${token}`,
+            chalk.green("Authorization successful"),
+          ].join("\n"),
+      );
       return true;
     } catch (error) {
-      console.error("Error authorizing payee:", error);
+      out.fail("TX_FAILED", `Error authorizing payee: ${errMsg(error)}`, error);
       return false;
     }
   }
@@ -3981,7 +4333,9 @@ export class Commands {
     );
     const authorization = authorizations[0];
     if (!authorization || authorization.length === 0) {
-      console.log("No authorizations found");
+      out.result({ token, payee, authorizations: [] }, () =>
+        "No authorizations found",
+      );
       return;
     }
 
@@ -4010,17 +4364,39 @@ export class Commands {
             expirySeconds * 1000 < Date.now() ? " — EXPIRED/revoked" : ""
           }`;
 
-    console.log("Authorizations found:");
-    // Escrow v2: currentLockedAmount reflects only the payer's OWN locked funds (P), not any
-    // provider-sponsored portion (S). The sponsored bucket is read via getEscrowInfo.
-    console.log(
-      `- Current Locked Amount (payer-funded): ${Number(currentLockedAmount)}`,
+    const authEntry = {
+      // Escrow v2: currentLockedAmount reflects only the payer's OWN locked funds (P), not
+      // any provider-sponsored portion (S). The sponsored bucket is read via getEscrowInfo.
+      currentLockedAmount: Number(currentLockedAmount),
+      // Exact decimal strings for on-chain integer counts/limits: Number() would round a
+      // value above 2^53 (a uint256 limit can be huge), making JSON disagree with the human
+      // output below, which prints the exact bigint.
+      currentLocks: authorization.currentLocks.toString(),
+      maxLockedAmount: Number(maxLockedAmount),
+      maxLockSeconds: authorization.maxLockSeconds.toString(),
+      maxLockCounts: authorization.maxLockCounts.toString(),
+      expiryTimestamp: expirySeconds || 0,
+    };
+    out.result(
+      {
+        token,
+        payee,
+        ...authEntry,
+        // Also expose it inside the same `authorizations` array the empty-result branch
+        // returns, so a client can read one consistent shape in both cases.
+        authorizations: [authEntry],
+      },
+      () =>
+        [
+          "Authorizations found:",
+          `- Current Locked Amount (payer-funded): ${Number(currentLockedAmount)}`,
+          `- Current Locks: ${authorization.currentLocks}`,
+          `- Max locked amount: ${Number(maxLockedAmount)}`,
+          `- Max lock seconds: ${authorization.maxLockSeconds}`,
+          `- Max lock counts: ${authorization.maxLockCounts}`,
+          `- Expiry: ${expiryLabel}`,
+        ].join("\n"),
     );
-    console.log(`- Current Locks: ${authorization.currentLocks}`);
-    console.log(`- Max locked amount: ${Number(maxLockedAmount)}`);
-    console.log(`- Max lock seconds: ${authorization.maxLockSeconds}`);
-    console.log(`- Max lock counts: ${authorization.maxLockCounts}`);
-    console.log(`- Expiry: ${expiryLabel}`);
 
     return authorizations;
   }
@@ -4040,23 +4416,28 @@ export class Commands {
       chainId,
     );
 
-    console.log(`Escrow ${escrowAddress} (chain ${chainId}):`);
+    const lines: string[] = [`Escrow ${escrowAddress} (chain ${chainId}):`];
+    const data: Record<string, unknown> = { escrow: escrowAddress, chainId };
 
     // version() / escrowKind() only exist on a v2 escrow — a legacy escrow reverts or lacks the
     // method, which surfaces as a thrown error; catch and report "legacy (pre-v2)".
     let isV2 = true;
     try {
       const version = await escrow.version();
-      console.log(`- Version: ${version}`);
+      data.version = version;
+      lines.push(`- Version: ${version}`);
     } catch {
       isV2 = false;
-      console.log("- Version: legacy (pre-v2, no on-chain version())");
+      data.version = null;
+      data.legacy = true;
+      lines.push("- Version: legacy (pre-v2, no on-chain version())");
     }
 
     if (isV2) {
       try {
         const kind = await escrow.escrowKind();
-        console.log(
+        data.kind = kind === 1 ? "ENTERPRISE" : "COMMUNITY";
+        lines.push(
           `- Kind: ${kind === 1 ? "ENTERPRISE (fee-gated)" : "COMMUNITY (permissionless)"}`,
         );
       } catch {
@@ -4067,13 +4448,16 @@ export class Commands {
     // supportsInterface() is safe against a legacy escrow (returns false on revert).
     const lockSubsidy = await escrow.isEscrowLockSubsidy();
     const enterprise = await escrow.isEscrowEnterprise();
-    console.log(`- Lock-time sponsorship (IEscrowLockSubsidy): ${lockSubsidy}`);
-    console.log(`- Enterprise (IEscrowEnterprise): ${enterprise}`);
+    data.lockSubsidy = lockSubsidy;
+    data.enterprise = enterprise;
+    lines.push(`- Lock-time sponsorship (IEscrowLockSubsidy): ${lockSubsidy}`);
+    lines.push(`- Enterprise (IEscrowEnterprise): ${enterprise}`);
 
     if (lockSubsidy) {
       try {
         const max = await escrow.maxSponsorsPerLock();
-        console.log(`- Max sponsors per lock: ${max}`);
+        data.maxSponsorsPerLock = Number(max);
+        lines.push(`- Max sponsors per lock: ${max}`);
       } catch {
         /* ignore */
       }
@@ -4081,16 +4465,18 @@ export class Commands {
 
     if (!token) {
       if (lockSubsidy || enterprise) {
-        console.log(
+        lines.push(
           chalk.gray(
             "Pass a token address to also see the sponsored bucket / fee gate for that token.",
           ),
         );
       }
+      out.result(data, () => lines.join("\n"));
       return;
     }
 
     const tokenAddress = getAddress(token);
+    data.token = token;
 
     if (lockSubsidy) {
       try {
@@ -4099,10 +4485,12 @@ export class Commands {
           await this.signer.getAddress(),
           tokenAddress,
         );
-        console.log(`- Sponsored bucket total (${token}): ${sponsoredTotal}`);
-        console.log(`- Your reclaimable (${token}): ${reclaimable}`);
+        data.sponsoredTotal = sponsoredTotal.toString();
+        data.reclaimable = reclaimable.toString();
+        lines.push(`- Sponsored bucket total (${token}): ${sponsoredTotal}`);
+        lines.push(`- Your reclaimable (${token}): ${reclaimable}`);
       } catch (error) {
-        console.error(chalk.yellow("Could not read sponsorship state:"), error);
+        out.warn(`Could not read sponsorship state: ${errMsg(error)}`);
       }
     }
 
@@ -4110,15 +4498,15 @@ export class Commands {
       try {
         const collector = await escrow.feeCollector();
         const allowed = await escrow.isTokenAllowed(tokenAddress);
-        console.log(`- Fee collector: ${collector}`);
-        console.log(`- Token allowed (${token}): ${allowed}`);
+        data.feeCollector = collector;
+        data.tokenAllowed = allowed;
+        lines.push(`- Fee collector: ${collector}`);
+        lines.push(`- Token allowed (${token}): ${allowed}`);
       } catch (error) {
-        console.error(
-          chalk.yellow("Could not read enterprise fee gate:"),
-          error,
-        );
+        out.warn(`Could not read enterprise fee gate: ${errMsg(error)}`);
       }
     }
+    out.result(data, () => lines.join("\n"));
   }
 
   // Map the user's --jobType to the on-chain JobType enum (NONE=0, COMPUTE=1, SERVICE=2,
@@ -4152,10 +4540,9 @@ export class Commands {
     } = {},
   ): Promise<void> {
     if (!token) {
-      console.error(
-        chalk.red(
-          "A token address is required. Pass it positionally (getNodeSubsidyStatus 0x...) or with --token 0x...",
-        ),
+      out.fail(
+        "INVALID_ARGUMENT",
+        "A token address is required. Pass it positionally (getNodeSubsidyStatus 0x...) or with --token 0x...",
       );
       return;
     }
@@ -4171,19 +4558,17 @@ export class Commands {
     // (status.address), so the caller never has to supply it separately.
     const nodeUrl = opts.node || getCurrentNodeUrl();
     if (!nodeUrl) {
-      console.error(
-        chalk.red(
-          "No Ocean Node to query. Set one with setNode, or pass --node <url|peerId>.",
-        ),
+      out.fail(
+        "NO_NODE",
+        "No Ocean Node to query. Set one with setNode, or pass --node <url|peerId>.",
       );
       return;
     }
     const status = await validateNode(nodeUrl);
     if (!status) {
-      console.error(
-        chalk.red(
-          `Could not read status of ${nodeUrl}. The node advertises which subsidy providers it supports.`,
-        ),
+      out.fail(
+        "NODE_UNREACHABLE",
+        `Could not read status of ${nodeUrl}. The node advertises which subsidy providers it supports.`,
       );
       return;
     }
@@ -4201,31 +4586,29 @@ export class Commands {
       );
       addresses = resolved.addresses;
       if (resolved.ignored.length) {
-        console.warn(
-          chalk.yellow(
-            `Ignoring --subsidy address(es) the node does not advertise (its provider filter is on): ${resolved.ignored.join(
-              ", ",
-            )}`,
-          ),
+        out.warn(
+          `Ignoring --subsidy address(es) the node does not advertise (its provider filter is on): ${resolved.ignored.join(
+            ", ",
+          )}`,
         );
       }
       if (resolved.notAdvertised.length) {
-        console.log(
-          chalk.yellow(
-            `Not a node default — the node accepts these only when named with --subsidyProviders: ${resolved.notAdvertised.join(
-              ", ",
-            )}`,
-          ),
+        out.warn(
+          `Not a node default — the node accepts these only when named with --subsidyProviders: ${resolved.notAdvertised.join(
+            ", ",
+          )}`,
         );
       }
       jobType = this.mapJobType(opts.jobType);
     } catch (e) {
-      console.error(chalk.red((e as Error).message));
+      out.fail("INVALID_ARGUMENT", (e as Error).message, e);
       return;
     }
 
+    const reports: Record<string, unknown>[] = [];
+    const texts: string[] = [];
     for (const address of addresses) {
-      await this.reportSubsidyProvider(this.signer, address, chainId, {
+      const r = await this.reportSubsidyProvider(this.signer, address, chainId, {
         payer,
         tokenAddress,
         nodeAddress,
@@ -4233,7 +4616,13 @@ export class Commands {
         jobTypeLabel: opts.jobType,
         amount: opts.amount,
       });
+      reports.push(r.data);
+      texts.push(r.text);
     }
+    out.result(
+      { node: nodeUrl, chainId, token, providers: reports },
+      () => texts.join("\n"),
+    );
   }
 
   /**
@@ -4257,11 +4646,12 @@ export class Commands {
       jobTypeLabel?: string;
       amount?: string;
     },
-  ): Promise<void> {
+  ): Promise<{ data: Record<string, unknown>; text: string }> {
     const { payer, tokenAddress, nodeAddress, jobType } = opts;
-    console.log(
+    const lines: string[] = [
       chalk.cyan(`\n=== Subsidy provider ${address} (chain ${chainId}) ===`),
-    );
+    ];
+    const data: Record<string, unknown> = { address, chainId };
     try {
       const view = new SubsidyView(signer, address, chainId);
       // We don't gate on `isSubsidyView()` (ERC-165) — it can under-report. `subsidyKind()`
@@ -4271,31 +4661,37 @@ export class Commands {
       try {
         kind = await view.subsidyKind();
       } catch {
-        console.warn(
+        data.readable = false;
+        lines.push(
           chalk.yellow(
             `  ${address} is not a readable subsidy provider (subsidyKind() reverted) — skipping.`,
           ),
         );
-        return;
+        return { data, text: lines.join("\n") };
       }
-      console.log(`  Kind: ${SubsidyKind[kind] ?? kind}`);
+      data.readable = true;
+      data.kind = SubsidyKind[kind] ?? kind;
+      lines.push(`  Kind: ${SubsidyKind[kind] ?? kind}`);
 
       const report = await view.subsidyBuckets(payer, tokenAddress);
-      console.log(
+      data.paused = report.paused;
+      data.userAllowed = report.userAllowed;
+      data.tokenEnabled = report.tokenEnabled;
+      lines.push(
         report.paused
           ? chalk.red(
               "  Paused: true (this subsidy provider is paused — no claims are possible)",
             )
           : chalk.green("  Paused: false"),
       );
-      console.log(
+      lines.push(
         report.userAllowed
           ? chalk.green("  User allowed: true")
           : chalk.red(
               "  User allowed: false (you are not on this provider's user access list — you cannot use this subsidy provider)",
             ),
       );
-      console.log(
+      lines.push(
         report.tokenEnabled
           ? chalk.green("  Token enabled: true")
           : chalk.red(
@@ -4303,34 +4699,38 @@ export class Commands {
             ),
       );
       if (!report.buckets || report.buckets.length === 0) {
-        console.log("  Buckets: (none)");
+        data.buckets = [];
+        lines.push("  Buckets: (none)");
       } else {
-        console.log("  Buckets:");
+        data.buckets = report.buckets.map((b) => ({
+          period: SubsidyPeriod[b.period] ?? b.period,
+          limit: b.unlimited ? "unlimited" : b.limit,
+          used: b.used,
+          remaining: b.remaining,
+          resetsAt: b.resetsAt && b.resetsAt !== "0" ? b.resetsAt : undefined,
+        }));
+        lines.push("  Buckets:");
         for (const b of report.buckets) {
           const period = SubsidyPeriod[b.period] ?? b.period;
           const cap = b.unlimited ? "unlimited" : b.limit;
           const reset =
             b.resetsAt && b.resetsAt !== "0" ? ` resetsAt=${b.resetsAt}` : "";
-          console.log(
+          lines.push(
             `    - ${period}: limit=${cap} used=${b.used} remaining=${b.remaining}${reset}`,
           );
         }
       }
 
-      console.log(
-        `  Remaining subsidy (claimable now): ${await view.remainingSubsidy(
-          payer,
-          tokenAddress,
-        )}`,
-      );
-      console.log(
-        `  Contract available balance: ${await view.availableBalance(
-          tokenAddress,
-        )}`,
-      );
+      const remainingSubsidy = await view.remainingSubsidy(payer, tokenAddress);
+      const availableBalance = await view.availableBalance(tokenAddress);
+      data.remainingSubsidy = remainingSubsidy.toString();
+      data.availableBalance = availableBalance.toString();
+      lines.push(`  Remaining subsidy (claimable now): ${remainingSubsidy}`);
+      lines.push(`  Contract available balance: ${availableBalance}`);
       if (nodeAddress) {
         const nodeAllowed = await view.isNodeAllowed(nodeAddress);
-        console.log(
+        data.nodeAllowed = nodeAllowed;
+        lines.push(
           nodeAllowed
             ? chalk.green(`  Node allowed (isNodeAllowed, ${nodeAddress}): true`)
             : chalk.red(
@@ -4339,10 +4739,10 @@ export class Commands {
         );
       }
       if (jobType !== undefined) {
-        console.log(
-          `  Job type subsidized (${opts.jobTypeLabel}): ${await view.isJobTypeSubsidized(
-            jobType,
-          )}`,
+        const subsidized = await view.isJobTypeSubsidized(jobType);
+        data.jobTypeSubsidized = subsidized;
+        lines.push(
+          `  Job type subsidized (${opts.jobTypeLabel}): ${subsidized}`,
         );
       }
 
@@ -4356,7 +4756,12 @@ export class Commands {
           opts.amount,
           opts.amount, // subsidyNeeded: request the full amount; the contract caps it
         );
-        console.log(
+        data.quote = {
+          amount: opts.amount,
+          subsidy: quote.subsidy.toString(),
+          bonus: quote.bonus.toString(),
+        };
+        lines.push(
           `  Quote for amount ${opts.amount}: subsidy=${quote.subsidy} bonus=${quote.bonus}`,
         );
       }
@@ -4365,51 +4770,68 @@ export class Commands {
       if (kind === SubsidyKind.ROLLING_WINDOW) {
         const opf = new OPFSubsidyProvider(signer, address, chainId);
         const limits = await opf.getTokenLimits(tokenAddress);
-        console.log("  Rolling-window detail:");
-        console.log(`    token config: subsidy=${Number(limits.pctBps) / 100}%`);
-        console.log(
-          `    remaining daily/weekly/monthly: ${await opf.remainingDaily(
-            payer,
-            tokenAddress,
-          )} / ${await opf.remainingWeekly(
-            payer,
-            tokenAddress,
-          )} / ${await opf.remainingMonthly(payer, tokenAddress)}`,
+        const remaining = [
+          await opf.remainingDaily(payer, tokenAddress),
+          await opf.remainingWeekly(payer, tokenAddress),
+          await opf.remainingMonthly(payer, tokenAddress),
+        ];
+        const used = [
+          await opf.dailyUsedBy(payer, tokenAddress),
+          await opf.weeklyUsedBy(payer, tokenAddress),
+          await opf.monthlyUsedBy(payer, tokenAddress),
+        ];
+        data.rollingWindow = {
+          subsidyPct: Number(limits.pctBps) / 100,
+          remaining: {
+            daily: remaining[0].toString(),
+            weekly: remaining[1].toString(),
+            monthly: remaining[2].toString(),
+          },
+          used: {
+            daily: used[0].toString(),
+            weekly: used[1].toString(),
+            monthly: used[2].toString(),
+          },
+        };
+        lines.push("  Rolling-window detail:");
+        lines.push(`    token config: subsidy=${Number(limits.pctBps) / 100}%`);
+        lines.push(
+          `    remaining daily/weekly/monthly: ${remaining[0]} / ${remaining[1]} / ${remaining[2]}`,
         );
-        console.log(
-          `    used daily/weekly/monthly: ${await opf.dailyUsedBy(
-            payer,
-            tokenAddress,
-          )} / ${await opf.weeklyUsedBy(
-            payer,
-            tokenAddress,
-          )} / ${await opf.monthlyUsedBy(payer, tokenAddress)}`,
+        lines.push(
+          `    used daily/weekly/monthly: ${used[0]} / ${used[1]} / ${used[2]}`,
         );
       } else if (kind === SubsidyKind.ONE_TIME) {
         const one = new OneTimeSubsidyProvider(signer, address, chainId);
         const cfg = await one.getTokenConfig(tokenAddress);
-        console.log("  One-time detail:");
-        console.log(
+        const effective = await one.effectiveCredit(payer, tokenAddress);
+        const remaining = await one.remainingCredit(payer, tokenAddress);
+        const used = await one.usedBy(payer, tokenAddress);
+        data.oneTime = {
+          subsidyPct: Number(cfg.pctBps) / 100,
+          defaultCredit: cfg.defaultCredit.toString(),
+          effectiveCredit: effective.toString(),
+          remainingCredit: remaining.toString(),
+          usedCredit: used.toString(),
+        };
+        lines.push("  One-time detail:");
+        lines.push(
           `    token config: subsidy=${Number(cfg.pctBps) / 100}% defaultCredit=${
             cfg.defaultCredit
           }`,
         );
-        console.log(
-          `    effective/remaining/used credit: ${await one.effectiveCredit(
-            payer,
-            tokenAddress,
-          )} / ${await one.remainingCredit(
-            payer,
-            tokenAddress,
-          )} / ${await one.usedBy(payer, tokenAddress)}`,
+        lines.push(
+          `    effective/remaining/used credit: ${effective} / ${remaining} / ${used}`,
         );
       }
     } catch (error) {
-      console.error(
-        chalk.red(`  Error reading ${address}:`),
-        (error as Error).message ?? error,
+      data.error = errMsg(error);
+      lines.push(
+        chalk.red(`  Error reading ${address}: `) +
+          ((error as Error).message ?? String(error)),
       );
     }
+    return { data, text: lines.join("\n") };
   }
 
   /**
@@ -4432,18 +4854,16 @@ export class Commands {
     } = {},
   ): Promise<void> {
     if (!subsidyProviderAddress) {
-      console.error(
-        chalk.red(
-          "A subsidy provider address is required (getSubsidyStatus <providerAddress> <tokenAddress>).",
-        ),
+      out.fail(
+        "INVALID_ARGUMENT",
+        "A subsidy provider address is required (getSubsidyStatus <providerAddress> <tokenAddress>).",
       );
       return;
     }
     if (!token) {
-      console.error(
-        chalk.red(
-          "A token address is required (getSubsidyStatus <providerAddress> <tokenAddress>).",
-        ),
+      out.fail(
+        "INVALID_ARGUMENT",
+        "A token address is required (getSubsidyStatus <providerAddress> <tokenAddress>).",
       );
       return;
     }
@@ -4454,7 +4874,7 @@ export class Commands {
       providerAddress = getAddress(subsidyProviderAddress);
       tokenAddress = getAddress(token);
     } catch (e) {
-      console.error(chalk.red(`Invalid address: ${(e as Error).message}`));
+      out.fail("INVALID_ARGUMENT", `Invalid address: ${(e as Error).message}`, e);
       return;
     }
 
@@ -4467,7 +4887,7 @@ export class Commands {
         ? Number(opts.chainId)
         : undefined;
     if (chainId !== undefined && !Number.isFinite(chainId)) {
-      console.error(chalk.red(`Invalid chainId '${opts.chainId}'.`));
+      out.fail("INVALID_ARGUMENT", `Invalid chainId '${opts.chainId}'.`);
       return;
     }
     if (chainId === undefined) {
@@ -4479,20 +4899,18 @@ export class Commands {
         }
       }
       if (matches.length === 0) {
-        console.error(
-          chalk.red(
-            `Could not determine the chain for ${providerAddress}. It is not in your saved subsidy providers (add it with addSubsidyProvider, or list them with listSubsidyProviders) — pass a chainId: getSubsidyStatus <providerAddress> <tokenAddress> <chainId>.`,
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Could not determine the chain for ${providerAddress}. It is not in your saved subsidy providers (add it with addSubsidyProvider, or list them with listSubsidyProviders) — pass a chainId: getSubsidyStatus <providerAddress> <tokenAddress> <chainId>.`,
         );
         return;
       }
       if (matches.length > 1) {
-        console.error(
-          chalk.red(
-            `${providerAddress} is saved on multiple chains (${matches.join(
-              ", ",
-            )}) — pass a chainId to disambiguate: getSubsidyStatus <providerAddress> <tokenAddress> <chainId>.`,
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `${providerAddress} is saved on multiple chains (${matches.join(
+            ", ",
+          )}) — pass a chainId to disambiguate: getSubsidyStatus <providerAddress> <tokenAddress> <chainId>.`,
         );
         return;
       }
@@ -4503,10 +4921,10 @@ export class Commands {
     try {
       signer = await this.signerFor(chainId);
     } catch (e) {
-      console.error(
-        chalk.red(
-          `No RPC registered for chain ${chainId}: ${(e as Error).message}`,
-        ),
+      out.fail(
+        "CHAIN_NOT_CONFIGURED",
+        `No RPC registered for chain ${chainId}: ${(e as Error).message}`,
+        e,
       );
       return;
     }
@@ -4515,7 +4933,7 @@ export class Commands {
     try {
       jobType = this.mapJobType(opts.jobType);
     } catch (e) {
-      console.error(chalk.red((e as Error).message));
+      out.fail("INVALID_ARGUMENT", (e as Error).message, e);
       return;
     }
 
@@ -4529,7 +4947,7 @@ export class Commands {
     }
 
     const payer = await signer.getAddress();
-    await this.reportSubsidyProvider(signer, providerAddress, chainId, {
+    const r = await this.reportSubsidyProvider(signer, providerAddress, chainId, {
       payer,
       tokenAddress,
       nodeAddress,
@@ -4537,6 +4955,7 @@ export class Commands {
       jobTypeLabel: opts.jobType,
       amount: opts.amount,
     });
+    out.result(r.data, () => r.text);
   }
 
   public async createAccessList(args: string[]): Promise<void> {
@@ -4549,17 +4968,16 @@ export class Commands {
         : [];
 
       if (!name || !symbol) {
-        console.error(chalk.red("Name and symbol are required"));
+        out.fail("INVALID_ARGUMENT", "Name and symbol are required");
         return;
       }
 
       const chainId = Number(this.config.chainId);
       const config = getConfigFor(chainId);
       if (!config?.accessListFactory) {
-        console.error(
-          chalk.red(
-            `Access list factory address not found for chain ${chainId}. Set ADDRESS_FILE to a deployment for this chain, or use a supported chain.`,
-          ),
+        out.fail(
+          "CHAIN_NOT_CONFIGURED",
+          `Access list factory address not found for chain ${chainId}. Set ADDRESS_FILE to a deployment for this chain, or use a supported chain.`,
         );
         return;
       }
@@ -4574,12 +4992,12 @@ export class Commands {
         () => "https://oceanprotocol.com/nft/",
       );
 
-      console.log(chalk.cyan("Creating new access list..."));
-      console.log(`Name: ${name}`);
-      console.log(`Symbol: ${symbol}`);
-      console.log(`Transferable: ${transferable}`);
-      console.log(`Owner: ${owner}`);
-      console.log(
+      out.info(chalk.cyan("Creating new access list..."));
+      out.info(`Name: ${name}`);
+      out.info(`Symbol: ${symbol}`);
+      out.info(`Transferable: ${transferable}`);
+      out.info(`Owner: ${owner}`);
+      out.info(
         `Initial users: ${
           initialUsers.length > 0 ? initialUsers.join(", ") : "none"
         }`,
@@ -4595,10 +5013,28 @@ export class Commands {
           initialUsers,
         );
 
-      console.log(chalk.green(`\nAccess list created successfully!`));
-      console.log(chalk.green(`Contract address: ${accessListAddress}`));
+      out.result(
+        {
+          address: accessListAddress,
+          name,
+          symbol,
+          transferable,
+          owner,
+          initialUsers,
+          chainId,
+        },
+        () =>
+          [
+            chalk.green(`\nAccess list created successfully!`),
+            chalk.green(`Contract address: ${accessListAddress}`),
+          ].join("\n"),
+      );
     } catch (error) {
-      console.error(chalk.red("Error creating access list:"), error);
+      out.fail(
+        "TX_FAILED",
+        `Error creating access list: ${errMsg(error)}`,
+        error,
+      );
     }
   }
 
@@ -4608,8 +5044,9 @@ export class Commands {
       const users = args[1].split(",").map((u) => u.trim());
 
       if (!accessListAddress || users.length === 0) {
-        console.error(
-          chalk.red("Access list address and at least one user are required"),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Access list address and at least one user are required",
         );
         return;
       }
@@ -4620,9 +5057,7 @@ export class Commands {
         Number(this.config.chainId),
       );
 
-      console.log(
-        chalk.cyan(`Adding ${users.length} user(s) to access list...`),
-      );
+      out.info(chalk.cyan(`Adding ${users.length} user(s) to access list...`));
 
       if (users.length === 1) {
         const tx = await accessList.mint(
@@ -4630,8 +5065,10 @@ export class Commands {
           "https://oceanprotocol.com/nft/",
         );
         await tx.wait();
-        console.log(
-          chalk.green(`Successfully added user ${users[0]} to access list`),
+        out.result(
+          { accessList: accessListAddress, users, txHash: tx.hash },
+          () =>
+            chalk.green(`Successfully added user ${users[0]} to access list`),
         );
         return;
       }
@@ -4639,23 +5076,46 @@ export class Commands {
       const tokenURIs = users.map(() => "https://oceanprotocol.com/nft/");
       const tx = await accessList.batchMint(users, tokenURIs);
       await tx.wait();
-      console.log(
-        chalk.green(`Successfully added ${users.length} users to access list:`),
+      out.result(
+        { accessList: accessListAddress, users, txHash: tx.hash },
+        () =>
+          [
+            chalk.green(
+              `Successfully added ${users.length} users to access list:`,
+            ),
+            ...users.map((user) => `  - ${user}`),
+          ].join("\n"),
       );
-      users.forEach((user) => console.log(`  - ${user}`));
     } catch (error) {
-      console.error(chalk.red("Error adding users to access list:"), error);
+      out.fail(
+        "TX_FAILED",
+        `Error adding users to access list: ${errMsg(error)}`,
+        error,
+      );
     }
   }
 
   public async checkAccessList(args: string[]): Promise<void> {
+    const accessListAddress = args[0];
+    // Hoisted so the outer catch can still emit checks already completed before a later
+    // user's balance lookup throws.
+    const results: { user: string; hasAccess: boolean; balance: string }[] = [];
+    const renderResults = (): string =>
+      results
+        .map((r) =>
+          r.hasAccess
+            ? chalk.green(`✓ ${r.user}: Has access (balance: ${r.balance})`)
+            : chalk.red(`✗ ${r.user}: No access`),
+        )
+        .join("\n");
+    let resultEmitted = false;
     try {
-      const accessListAddress = args[0];
       const users = args[1].split(",").map((u) => u.trim());
 
       if (!accessListAddress || users.length === 0) {
-        console.error(
-          chalk.red("Access list address and at least one user are required"),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Access list address and at least one user are required",
         );
         return;
       }
@@ -4666,41 +5126,54 @@ export class Commands {
         Number(this.config.chainId),
       );
 
-      console.log(
+      out.info(
         chalk.cyan(`Checking access list for ${users.length} user(s)...\n`),
       );
 
       for (const user of users) {
         const balance = await accessList.balance(user);
         const hasAccess = Number(balance) > 0;
-
-        if (hasAccess) {
-          console.log(
-            chalk.green(`✓ ${user}: Has access (balance: ${balance})`),
-          );
-        } else {
-          console.log(chalk.red(`✗ ${user}: No access`));
-        }
+        results.push({ user, hasAccess, balance: balance.toString() });
       }
+      out.result({ accessList: accessListAddress, results }, renderResults);
+      resultEmitted = true;
     } catch (error) {
-      console.error(chalk.red("Error checking access list:"), error);
-      // Rethrow so the process exits non-zero on a genuine failure (e.g. an
-      // invalid address). The REPL's runTokens() catches this and stays alive;
-      // one-shot mode surfaces it as exit 1.
-      throw error;
+      // Emit the checks already completed as partial data, then record the failure
+      // (out.fail drives the non-zero one-shot exit).
+      if (!resultEmitted && results.length) {
+        out.result({ accessList: accessListAddress, results }, renderResults);
+      }
+      out.fail(
+        "NODE_ERROR",
+        `Error checking access list: ${errMsg(error)}`,
+        error,
+      );
     }
   }
 
   public async removeFromAccessList(args: string[]): Promise<void> {
+    const accessListAddress = args[0];
+    // Hoisted above the try so the outer catch can still emit whatever was confirmed
+    // before an error (e.g. a later user's lookup throwing after earlier burns succeeded).
+    const lines: string[] = [];
+    const summary: {
+      user: string;
+      removedTokenIds: number[];
+      failedTokenIds?: number[];
+      remainingBalance?: number;
+      skipped?: boolean;
+    }[] = [];
+    // Users who still hold ≥1 token after the loop (some burn failed) — they retain
+    // access, so this is a partial failure, not a success.
+    const incompleteUsers: string[] = [];
+    let resultEmitted = false;
     try {
-      const accessListAddress = args[0];
       const users = args[1].split(",").map((u) => u.trim());
 
       if (!accessListAddress || users.length === 0) {
-        console.error(
-          chalk.red(
-            "Access list address and at least one user address are required",
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Access list address and at least one user address are required",
         );
         return;
       }
@@ -4711,18 +5184,19 @@ export class Commands {
         Number(this.config.chainId),
       );
 
-      console.log(
+      out.info(
         chalk.cyan(`Removing ${users.length} user(s) from access list...`),
       );
       for (const user of users) {
         const balance = await accessList.balance(user);
 
         if (Number(balance) === 0) {
-          console.log(
+          lines.push(
             chalk.yellow(
               `⚠ User ${user} is not on the access list, skipping...`,
             ),
           );
+          summary.push({ user, removedTokenIds: [], skipped: true });
           continue;
         }
 
@@ -4748,6 +5222,8 @@ export class Commands {
         }
 
         let removedCount = 0;
+        const removedTokenIds: number[] = [];
+        const failedTokenIds: number[] = [];
         for (const tokenId of tokenIds) {
           try {
             // burn() already waits for the receipt internally and returns null
@@ -4772,14 +5248,16 @@ export class Commands {
               );
             }
 
-            console.log(
+            lines.push(
               chalk.green(
                 `✓ Successfully removed user ${user} (token ID: ${tokenId})`,
               ),
             );
             removedCount++;
+            removedTokenIds.push(tokenId);
           } catch (e: any) {
-            console.log(
+            failedTokenIds.push(tokenId);
+            lines.push(
               chalk.yellow(
                 `⚠ Could not remove token ${tokenId} for user ${user}: ${e.message}`,
               ),
@@ -4788,86 +5266,78 @@ export class Commands {
         }
 
         if (removedCount === 0) {
-          console.log(
+          lines.push(
             chalk.yellow(`⚠ Could not remove any tokens for user ${user}`),
           );
         } else if (removedCount < balanceNum) {
-          console.log(
+          lines.push(
             chalk.yellow(
               `⚠ Only removed ${removedCount} of ${balanceNum} tokens for user ${user}`,
             ),
           );
         }
+        // Don't infer current access from the pre-burn snapshot count: on a transferable
+        // list the user could have received another token meanwhile. Re-read the actual
+        // on-chain balance; fall back to the count comparison only if that read fails.
+        let remainingBalance: number | undefined;
+        try {
+          remainingBalance = Number(await contract.balanceOf(user));
+        } catch {
+          remainingBalance = undefined;
+        }
+        // Fail safe: if the post-burn balance read failed we cannot CONFIRM revocation,
+        // so treat the user as still holding access (flag incomplete, request a re-run)
+        // regardless of the pre-burn snapshot count — never report success unverified.
+        const stillHasAccess =
+          remainingBalance === undefined ? true : remainingBalance > 0;
+        if (stillHasAccess) {
+          incompleteUsers.push(user);
+          if (remainingBalance !== undefined && removedCount === balanceNum) {
+            lines.push(
+              chalk.yellow(
+                `⚠ User ${user} still holds ${remainingBalance} token(s) after burning the ${balanceNum} snapshotted — they may have received more; re-run to revoke.`,
+              ),
+            );
+          }
+        }
+        summary.push({
+          user,
+          removedTokenIds,
+          ...(failedTokenIds.length ? { failedTokenIds } : {}),
+          ...(remainingBalance !== undefined ? { remainingBalance } : {}),
+        });
       }
-    } catch (error) {
-      console.error(chalk.red("Error removing users from access list:"), error);
-      // Rethrow so the process exits non-zero on a genuine failure (e.g. an
-      // invalid address). The REPL's runTokens() catches this and stays alive;
-      // one-shot mode surfaces it as exit 1.
-      throw error;
-    }
-  }
-
-  public async downloadNodeLogs(args: string[]): Promise<void> {
-    try {
-      const outputLocation = args[0];
-      const last = args[1];
-      let from = args[2];
-      let to = args[3];
-      const maxLogs = args[4]
-        ? Math.min(parseInt(args[4], 10), 1000)
-        : undefined;
-
-      if (!outputLocation) {
-        console.error(chalk.red("Output location is required"));
-        return;
-      }
-
-      if (!fs.existsSync(outputLocation)) {
-        console.error(
-          chalk.red(`Output directory does not exist: ${outputLocation}`),
-        );
-        return;
-      }
-
-      if (last && (from || to)) {
-        console.error(chalk.red("Use either --last or --from/--to, not both"));
-        return;
-      }
-
-      if ((from && !to) || (!from && to)) {
-        console.error(
-          chalk.red(
-            "Both --from and --to are required when specifying a time range",
-          ),
-        );
-        return;
-      }
-
-      if (!last && !from && !to) {
-        to = `${Date.now()}`;
-        from = `${Date.now() - 60 * 60 * 1000}`; // default: last 1 hour
-      }
-
-      if (last) {
-        to = `${Date.now()}`;
-        from = `${Date.now() - parseInt(last, 10) * 60 * 60 * 1000}`;
-      }
-
-      const logs = await ProviderInstance.downloadNodeLogs(
-        this.oceanNodeUrl,
-        this.signer,
-        from,
-        to,
-        maxLogs,
+      // Emit the results first (confirmed + failed token IDs per user) so the JSON
+      // envelope carries them as data…
+      out.result(
+        { accessList: accessListAddress, removed: summary },
+        () => lines.join("\n"),
       );
-
-      const text = JSON.stringify(logs, null, 2);
-      const outputPath = `${outputLocation}/logs.json`;
-      fs.writeFileSync(outputPath, text);
-      console.log(chalk.green(`Logs saved to ${outputPath}`));
+      resultEmitted = true;
+      // …then flag incomplete revocation as a failure: a user who still holds a token
+      // retains access, which ok:true would hide. (Already-absent users skipped above
+      // never enter incompleteUsers, so they stay a successful skip.)
+      if (incompleteUsers.length) {
+        out.fail(
+          "TX_FAILED",
+          `Access not fully revoked for ${incompleteUsers.join(", ")} — some access NFTs could not be burned and the user(s) may retain access. Re-run removeFromAccessList to retry.`,
+        );
+      }
     } catch (error) {
-      console.error(chalk.red("Error downloading node logs: "), error);
+      // Preserve whatever was already confirmed before the error: if a later user's
+      // lookup throws after earlier burns succeeded, those burns must still reach the
+      // response. Then record the failure (out.fail drives the non-zero one-shot exit).
+      if (!resultEmitted && summary.length) {
+        out.result(
+          { accessList: accessListAddress, removed: summary },
+          () => lines.join("\n"),
+        );
+      }
+      out.fail(
+        "TX_FAILED",
+        `Error removing users from access list: ${errMsg(error)}`,
+        error,
+      );
     }
   }
 
@@ -4878,8 +5348,9 @@ export class Commands {
 
       if (accessListAddress) {
         if (!/^0x[a-fA-F0-9]{40}$/.test(accessListAddress)) {
-          console.error(
-            chalk.red(`Invalid access list address: ${accessListAddress}`),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Invalid access list address: ${accessListAddress}`,
           );
           return;
         }
@@ -4892,10 +5363,13 @@ export class Commands {
         this.signer,
         { accessLists },
       );
-      console.log(chalk.green("Bucket created."));
-      console.log(util.inspect(result, false, null, true));
+      out.result(result, () =>
+        [chalk.green("Bucket created."), util.inspect(result, false, null, true)].join(
+          "\n",
+        ),
+      );
     } catch (error) {
-      console.error(chalk.red("Error creating bucket: "), error);
+      out.fail("NODE_ERROR", `Error creating bucket: ${errMsg(error)}`, error);
     }
   }
 
@@ -4906,11 +5380,11 @@ export class Commands {
       const fileName =
         args[3] || (filePath ? path.basename(filePath) : undefined);
       if (!bucketId || !filePath) {
-        console.error(chalk.red("bucketId and filePath are required"));
+        out.fail("INVALID_ARGUMENT", "bucketId and filePath are required");
         return;
       }
       if (!fs.existsSync(filePath)) {
-        console.error(chalk.red(`File not found: ${filePath}`));
+        out.fail("IO_ERROR", `File not found: ${filePath}`);
         return;
       }
 
@@ -4925,14 +5399,14 @@ export class Commands {
           const pct = Math.floor((uploadedBytes / totalBytes) * 100);
           if (pct >= lastPct + 5) {
             lastPct = pct;
-            console.log(chalk.cyan(`Upload progress: ${pct}%`));
+            out.info(chalk.cyan(`Upload progress: ${pct}%`));
           }
           yield chunk;
         }
       };
 
       const stream = fs.createReadStream(filePath);
-      console.log(
+      out.info(
         chalk.cyan(
           `Starting upload of '${fileName}' (${totalBytes} bytes) to bucket ${bucketId}...`,
         ),
@@ -4945,12 +5419,14 @@ export class Commands {
         withProgress(stream as unknown as AsyncIterable<Uint8Array>),
         AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       );
-      console.log(
-        chalk.green(`File '${fileName}' uploaded to bucket ${bucketId}.`),
+      out.result(result, () =>
+        [
+          chalk.green(`File '${fileName}' uploaded to bucket ${bucketId}.`),
+          util.inspect(result, false, null, true),
+        ].join("\n"),
       );
-      console.log(util.inspect(result, false, null, true));
     } catch (error) {
-      console.error(chalk.red("Error uploading file: "), error);
+      out.fail("NODE_ERROR", `Error uploading file: ${errMsg(error)}`, error);
     }
   }
 
@@ -4962,10 +5438,14 @@ export class Commands {
         this.signer,
         owner,
       );
-      console.log(chalk.cyan(`Buckets owned by ${owner}:`));
-      console.log(util.inspect(buckets, false, null, true));
+      out.result({ owner, buckets }, () =>
+        [
+          chalk.cyan(`Buckets owned by ${owner}:`),
+          util.inspect(buckets, false, null, true),
+        ].join("\n"),
+      );
     } catch (error) {
-      console.error(chalk.red("Error listing buckets: "), error);
+      out.fail("NODE_ERROR", `Error listing buckets: ${errMsg(error)}`, error);
     }
   }
 
@@ -4973,7 +5453,7 @@ export class Commands {
     try {
       const bucketId = args[1];
       if (!bucketId) {
-        console.error(chalk.red("bucketId is required"));
+        out.fail("INVALID_ARGUMENT", "bucketId is required");
         return;
       }
       const files = await ProviderInstance.listPersistentStorageFiles(
@@ -4981,10 +5461,14 @@ export class Commands {
         this.signer,
         bucketId,
       );
-      console.log(chalk.cyan(`Files in bucket ${bucketId}:`));
-      console.log(util.inspect(files, false, null, true));
+      out.result({ bucketId, files }, () =>
+        [
+          chalk.cyan(`Files in bucket ${bucketId}:`),
+          util.inspect(files, false, null, true),
+        ].join("\n"),
+      );
     } catch (error) {
-      console.error(chalk.red("Error listing files: "), error);
+      out.fail("NODE_ERROR", `Error listing files: ${errMsg(error)}`, error);
     }
   }
 
@@ -4993,7 +5477,7 @@ export class Commands {
       const bucketId = args[1];
       const fileName = args[2];
       if (!bucketId || !fileName) {
-        console.error(chalk.red("bucketId and fileName are required"));
+        out.fail("INVALID_ARGUMENT", "bucketId and fileName are required");
         return;
       }
       const fileObject = await ProviderInstance.getPersistentStorageFileObject(
@@ -5002,9 +5486,13 @@ export class Commands {
         bucketId,
         fileName,
       );
-      console.log(JSON.stringify(fileObject, null, 2));
+      out.result(fileObject, () => JSON.stringify(fileObject, null, 2));
     } catch (error) {
-      console.error(chalk.red("Error getting file object: "), error);
+      out.fail(
+        "NODE_ERROR",
+        `Error getting file object: ${errMsg(error)}`,
+        error,
+      );
     }
   }
 
@@ -5013,7 +5501,7 @@ export class Commands {
       const bucketId = args[1];
       const fileName = args[2];
       if (!bucketId || !fileName) {
-        console.error(chalk.red("bucketId and fileName are required"));
+        out.fail("INVALID_ARGUMENT", "bucketId and fileName are required");
         return;
       }
       const result = await ProviderInstance.deletePersistentStorageFile(
@@ -5022,12 +5510,14 @@ export class Commands {
         bucketId,
         fileName,
       );
-      console.log(
-        chalk.green(`File '${fileName}' deleted from bucket ${bucketId}.`),
+      out.result({ bucketId, fileName, result }, () =>
+        [
+          chalk.green(`File '${fileName}' deleted from bucket ${bucketId}.`),
+          util.inspect(result, false, null, true),
+        ].join("\n"),
       );
-      console.log(util.inspect(result, false, null, true));
     } catch (error) {
-      console.error(chalk.red("Error deleting file: "), error);
+      out.fail("NODE_ERROR", `Error deleting file: ${errMsg(error)}`, error);
     }
   }
 
@@ -5042,7 +5532,7 @@ export class Commands {
       const fileName = args[2];
       const destPath = args[3] || ".";
       if (!bucketId || !fileName) {
-        console.error(chalk.red("bucketId and fileName are required"));
+        out.fail("INVALID_ARGUMENT", "bucketId and fileName are required");
         return;
       }
       // Strict offset parse: parseInt would accept junk suffixes ("6abc" -> 6),
@@ -5054,12 +5544,12 @@ export class Commands {
         rawOffset !== "" &&
         !/^\d+$/.test(String(rawOffset))
       ) {
-        console.error(chalk.red("offset must be a non-negative integer"));
+        out.fail("INVALID_ARGUMENT", "offset must be a non-negative integer");
         return;
       }
       const offset = rawOffset ? parseInt(String(rawOffset), 10) : 0;
       if (!Number.isSafeInteger(offset) || offset < 0) {
-        console.error(chalk.red("offset must be a non-negative integer"));
+        out.fail("INVALID_ARGUMENT", "offset must be a non-negative integer");
         return;
       }
 
@@ -5069,7 +5559,7 @@ export class Commands {
       // "."/".." cases, which would resolve to a directory (EISDIR on write).
       const base = path.basename(fileName);
       if (!base || base === "." || base === "..") {
-        console.error(chalk.red(`Invalid file name: ${fileName}`));
+        out.fail("INVALID_ARGUMENT", `Invalid file name: ${fileName}`);
         return;
       }
       const outPath = path.join(destPath, base);
@@ -5088,11 +5578,10 @@ export class Commands {
           existingSize = 0;
         }
         if (existingSize !== offset) {
-          console.error(
-            chalk.red(
-              `Cannot resume: '${outPath}' is ${existingSize} bytes but offset is ${offset}. ` +
-                `Re-run with offset ${existingSize}, or remove the file to start fresh.`,
-            ),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Cannot resume: '${outPath}' is ${existingSize} bytes but offset is ${offset}. ` +
+              `Re-run with offset ${existingSize}, or remove the file to start fresh.`,
           );
           return;
         }
@@ -5126,7 +5615,7 @@ export class Commands {
           yield chunk;
         }
       })();
-      const out = fs.createWriteStream(
+      const outStream = fs.createWriteStream(
         outPath,
         offset > 0 ? { flags: "a" } : {},
       );
@@ -5136,23 +5625,25 @@ export class Commands {
       // pre-existing file, so a later partial is genuinely ours. If the open
       // fails (EACCES/EISDIR on an existing entry), 'open' never fires and the
       // untouched entry is left alone and never advertised as resumable.
-      out.once("open", () => {
+      outStream.once("open", () => {
         outputInitialized = true;
       });
       // If the write side fails (open error, ENOSPC, etc.), abort the provider
       // read at once rather than letting it run on until the timeout.
-      out.once("error", () => abortController.abort());
-      await pipeline(counted, out, { signal });
+      outStream.once("error", () => abortController.abort());
+      await pipeline(counted, outStream, { signal });
 
-      console.log(
-        chalk.green(
-          `File '${fileName}' downloaded from bucket ${bucketId} (${received} bytes${
-            offset > 0 ? `, resumed from ${offset}` : ""
-          }): ${outPath}`,
-        ),
+      out.result(
+        { bucketId, fileName, outPath, bytes: received, resumedFrom: offset },
+        () =>
+          chalk.green(
+            `File '${fileName}' downloaded from bucket ${bucketId} (${received} bytes${
+              offset > 0 ? `, resumed from ${offset}` : ""
+            }): ${outPath}`,
+          ),
       );
     } catch (error) {
-      console.error(chalk.red("Error downloading file: "), error);
+      out.fail("NODE_ERROR", `Error downloading file: ${errMsg(error)}`, error);
       // Only hint resume when this run actually opened the output and wrote a
       // genuine partial. If the download failed before the output was opened,
       // any file on disk is a pre-existing, unrelated one — suggesting resume
@@ -5165,10 +5656,8 @@ export class Commands {
             if (fs.existsSync(outPath)) {
               const size = fs.statSync(outPath).size;
               if (size > 0) {
-                console.error(
-                  chalk.yellow(
-                    `Partial file kept (${size} bytes): ${outPath}. Resume with offset ${size}.`,
-                  ),
+                out.warn(
+                  `Partial file kept (${size} bytes): ${outPath}. Resume with offset ${size}.`,
                 );
               }
             }

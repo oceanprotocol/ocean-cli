@@ -125,28 +125,31 @@ describe("Ocean CLI Paid Compute", function () {
   });
 
   it("should get compute environments using 'npm run cli getComputeEnvironments'", async function () {
-    const output = await runCommand(`npm run cli getComputeEnvironments`);
-
-    const jsonMatch = output.match(
-      /Existing compute environments:\s*([\s\S]*)/,
+    // --output-format json emits a single JSON envelope on stdout whose `data` is the
+    // compute-environments array. The human format now prints a per-env summary, not a
+    // parseable JSON blob, so we read the canonical JSON envelope instead.
+    const output = await runCommand(
+      `npm run cli -- getComputeEnvironments --output-format json`,
     );
-    if (!jsonMatch) {
+
+    const line = output
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("{"))
+      .pop();
+    if (!line) {
       console.error("Raw output:", output);
-      throw new Error("Could not find compute environments in the output");
+      throw new Error("Could not find the JSON envelope in the output");
     }
 
     let environments;
     try {
-      // The CLI prints JSON.stringify(computeEnvs) on a single line, so the
-      // first line of the capture is the whole payload; the rest of the match
-      // is trailing CLI output. JSON.parse, never eval: this is process output,
-      // not code.
-      environments = JSON.parse(jsonMatch[1].split("\n")[0].trim());
+      const envelope = JSON.parse(line);
+      expect(envelope.ok, "envelope should be ok").to.equal(true);
+      environments = envelope.data;
     } catch (error) {
-      console.error(
-        `Extracted output: ${jsonMatch[0]} and final result: ${jsonMatch[1]}`,
-      );
-      throw new Error("Failed to parse the extracted output:\n" + error);
+      console.error("Envelope line:", line);
+      throw new Error("Failed to parse the JSON envelope:\n" + error);
     }
 
     expect(environments).to.be.an("array").that.is.not.empty;

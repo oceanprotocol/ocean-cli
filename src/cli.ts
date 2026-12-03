@@ -1,5 +1,12 @@
-import { Command } from "commander";
+import { Command, Option } from "commander";
+import {
+  out,
+  detectOutputFormat,
+  errMsg,
+  type OutputFormat,
+} from "./output.js";
 import { Commands } from "./commands.js";
+import * as admin from "./adminCommands.js";
 import fs from "fs";
 import path from "path";
 import { createRequire } from "module";
@@ -12,6 +19,8 @@ import {
   isP2pUri,
   ServiceStatusNumber,
   ServiceRestartParams,
+  decodeJwt,
+  listScopableCommands,
   ServicePortRequest,
 } from "@oceanprotocol/lib";
 import {
@@ -50,6 +59,7 @@ import {
   removeChain,
   clearConfigCache,
   redactRpcUrl,
+  redactUrlsInText,
 } from "./rpcRegistry.js";
 import {
   loadComputeSpec,
@@ -114,6 +124,10 @@ const NODE_FREE_COMMANDS = new Set([
   "listChains",
   "setChain",
   "getChain",
+  // Pure auth-token helpers — a static command catalog and a local JWT decoder.
+  // Neither touches the node, RPC, or signer.
+  "listScopableCommands",
+  "decodeAuthToken",
   // Configuration file commands — node-free, edit only the local config file.
   "getConfig",
   "setConfig",
@@ -262,7 +276,14 @@ const HELP_GROUPS: HelpGroup[] = [
   },
   {
     heading: "Tokens & auth",
-    commands: ["mintOcean", "generateAuthToken", "invalidateAuthToken"],
+    commands: [
+      "mintOcean",
+      "generateAuthToken",
+      "invalidateAuthToken",
+      "getNodeAuthTokenPolicy",
+      "listScopableCommands",
+      "decodeAuthToken",
+    ],
   },
   {
     heading: "Escrow payments",
@@ -308,7 +329,23 @@ const HELP_GROUPS: HelpGroup[] = [
       "deleteFile",
     ],
   },
-  { heading: "Admin", commands: ["downloadNodeLogs"] },
+  {
+    heading: "Admin",
+    commands: [
+      "getNodeStatus",
+      "setMaintenance",
+      "downloadNodeLogs",
+      "getNodeLog",
+      "getNodeConfig",
+      "setNodeConfig",
+      "reindexTx",
+      "reindexChain",
+      "indexer",
+      "adminStopJob",
+      "collectFees",
+      "stopNode",
+    ],
+  },
 ];
 
 // Every command name mentioned across all groups/subgroups, in listing order.
@@ -383,47 +420,50 @@ const pkg = createRequire(import.meta.url)("../package.json");
 
 // Print the subsidy-provider info a node advertises in its status (shared by getNode and
 // getNodeSubsidyProviders). `indent` lets getNode nest it under the node summary.
-function printSubsidyInfo(
+function renderSubsidyInfo(
   info: { providers: Record<string, string[]>; filter: boolean },
   indent = "  ",
-): void {
+): string {
   const chains = Object.keys(info.providers).filter(
     (c) => (info.providers[c]?.length ?? 0) > 0,
   );
+  const lines: string[] = [];
   if (chains.length === 0) {
-    console.log(
+    lines.push(
       chalk.yellow(`${indent}Subsidy providers: none advertised by this node.`),
     );
   } else {
-    console.log(`${indent}Subsidy providers:`);
+    lines.push(`${indent}Subsidy providers:`);
     for (const c of chains.sort()) {
-      console.log(`${indent}  chain ${c}: ${info.providers[c].join(", ")}`);
+      lines.push(`${indent}  chain ${c}: ${info.providers[c].join(", ")}`);
     }
   }
-  console.log(
+  lines.push(
     `${indent}Subsidy provider filter (whitelist enforced): ${
       info.filter ? "on" : "off"
     }`,
   );
+  return lines.join("\n");
 }
 
-// Print one chain's saved subsidy providers (used by listSubsidyProviders / getConfig).
+// Render one chain's saved subsidy providers (used by listSubsidyProviders / getConfig).
 // Each entry shows its 1-based number, an [on]/[off] status tag, the address, and the
 // description on its own indented line.
-function printSubsidyProviderChain(
+function renderSubsidyProviderChain(
   chainId: number,
   list: { address: string; enabled: boolean; description?: string }[],
-): void {
-  console.log(chalk.bold(`Subsidy providers — chain ${chainId}:`));
+): string {
+  const lines = [chalk.bold(`Subsidy providers — chain ${chainId}:`)];
   list.forEach((entry, i) => {
     const tag = entry.enabled
       ? chalk.green("[on] ")
       : chalk.gray("[off]");
-    console.log(`  ${i + 1}. ${tag} ${entry.address}`);
+    lines.push(`  ${i + 1}. ${tag} ${entry.address}`);
     if (entry.description) {
-      console.log(chalk.gray(`       ${entry.description}`));
+      lines.push(chalk.gray(`       ${entry.description}`));
     }
   });
+  return lines.join("\n");
 }
 
 // Parse a CLI JSON array-of-strings option (e.g. --cmd '["python","app.py"]').
@@ -714,7 +754,7 @@ async function routeExplicit(
     await commands.useChain(target);
     return target;
   } catch (e) {
-    console.error(chalk.red((e as Error).message));
+    out.fail("CHAIN_NOT_CONFIGURED", (e as Error).message, e);
     return null;
   }
 }
@@ -724,11 +764,9 @@ async function routeExplicit(
 function warnIfEnvShadows(envVar: string, saved: string): void {
   const original = originalEnvValue(envVar);
   if (isEnvProvided(envVar) && original !== saved) {
-    console.log(
-      chalk.yellow(
-        `Saved to ${configFilePath()}, but ${envVar} is set in your environment (${original}) ` +
-          `and will take precedence on the next start.`,
-      ),
+    out.warn(
+      `Saved to ${configFilePath()}, but ${envVar} is set in your environment (${original}) ` +
+        `and will take precedence on the next start.`,
     );
   }
 }
@@ -739,6 +777,8 @@ export async function createCLI() {
   // without credentials). Detect it from argv and skip both env validation and
   // the P2P bootstrap in that case; every real command still validates below.
   const argv = process.argv.slice(2);
+  // Honour --output-format for the pre-parse startup lines below, before commander runs.
+  out.begin(detectOutputFormat(argv), argv[0] ?? "");
   const isHelpOrVersion =
     argv.includes("--help") ||
     argv.includes("-h") ||
@@ -747,11 +787,25 @@ export async function createCLI() {
     argv[0] === "help" ||
     argv[0] === "h";
 
+  // The pure auth-token helpers — a static command catalog (`listScopableCommands`)
+  // and a local JWT decoder (`decodeAuthToken`) — touch no node, RPC, or signer, so
+  // like help/version they must run with no configuration at all. Matched against the
+  // raw argv[0], so this lists canonical names AND aliases.
+  const CREDENTIAL_FREE_COMMANDS = new Set([
+    "listScopableCommands",
+    "scopableCommands",
+    "decodeAuthToken",
+    "decodeToken",
+  ]);
+  const skipStartupConfig =
+    isHelpOrVersion || CREDENTIAL_FREE_COMMANDS.has(argv[0]);
+
   // Load the config file and hydrate process.env from it BEFORE any validation, and
   // before ocean.js ConfigHelper can read ADDRESS_FILE. Pure local I/O; never throws.
-  // On a pure help/version run the one-time legacy rpc.json import is skipped so
-  // `ocean-cli --help` never writes a file (hydration itself has no side effects).
-  initConfig(!isHelpOrVersion);
+  // On runs that need no configuration at all (help/version and the credential-free
+  // pure commands) the one-time legacy rpc.json import is skipped so they never write
+  // a file (hydration itself has no side effects).
+  initConfig(!skipStartupConfig);
 
   const isBootstrap = argv.length > 0 && CONFIG_BOOTSTRAP_COMMANDS.has(argv[0]);
   // Bare interactive start (no command, REPL mode): let the user in so they can addChain.
@@ -771,10 +825,11 @@ export async function createCLI() {
     "getSubsidyProviderStatus",
   ].includes(argv[0]);
 
-  if (!isHelpOrVersion) {
+  if (!skipStartupConfig) {
     const pathProblem = configPathProblem();
     if (pathProblem) {
-      console.error(chalk.red(pathProblem));
+      out.fail("INVALID_ARGUMENT", pathProblem);
+      out.end();
       process.exit(1);
     }
     if (
@@ -783,27 +838,30 @@ export async function createCLI() {
       !process.env.MNEMONIC &&
       !process.env.PRIVATE_KEY
     ) {
-      console.error(
-        chalk.red("Have you forgot to set MNEMONIC or PRIVATE_KEY?"),
+      out.fail(
+        "INVALID_ARGUMENT",
+        "Have you forgot to set MNEMONIC or PRIVATE_KEY?",
       );
+      out.end();
       process.exit(1);
     }
     const fileHasChains =
       Object.keys(readConfigFile().rpc ?? {}).length > 0;
     if (!process.env.RPC && !fileHasChains) {
       if (isBootstrap || isBareLoopStart) {
-        console.log(
+        out.info(
           chalk.yellow(
             "No RPC configured yet. Add one with `addChain <chainId> <rpcUrl>` (it is saved to the config file).",
           ),
         );
       } else {
-        console.error(chalk.red("Have you forgot to set env RPC?"));
-        console.error(
+        out.fail("INVALID_ARGUMENT", "Have you forgot to set env RPC?");
+        out.info(
           chalk.yellow(
             "Set RPC, or save one to the config file with: addChain <chainId> <rpcUrl>",
           ),
         );
+        out.end();
         process.exit(1);
       }
     }
@@ -814,7 +872,13 @@ export async function createCLI() {
       try {
         parseRpcEnv(process.env.RPC);
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        // The parse error can echo the raw RPC value (which may embed credentials);
+        // redact it before it reaches stderr/JSON, and attach only a safe detail field
+        // (never the raw error object, which could carry the value too).
+        out.fail("INVALID_ARGUMENT", redactUrlsInText(errMsg(e)), {
+          source: "env RPC",
+        });
+        out.end();
         process.exit(1);
       }
     }
@@ -822,7 +886,7 @@ export async function createCLI() {
 
   // NODE_URL is optional: without it the CLI still starts, but only the commands in
   // NODE_FREE_COMMANDS are accepted until `setNode` picks a node (see the gate below).
-  if (!isHelpOrVersion) {
+  if (!skipStartupConfig) {
     // A saved P2P node plus DISABLE_P2P is a contradiction: no node-using command could
     // reach it. Exit for those — but NOT for the config/bootstrap commands, a bare REPL
     // start, or a node-switch command, which are the ways to escape the deadlock
@@ -837,13 +901,13 @@ export async function createCLI() {
       isP2pUri(getCurrentNodeUrl())
     ) {
       const src = (v: string) => (wasHydrated(v) ? "config file" : "environment");
-      console.error(
-        chalk.red(
-          `The node (${getCurrentNodeUrl()}, from ${src("NODE_URL")}) is a P2P URI but P2P is disabled ` +
-            `(DISABLE_P2P=true, from ${src("DISABLE_P2P")}) — no command could reach it. ` +
-            `Change one of them (e.g. 'unsetConfig nodeUrl' or 'setNode <http-url>').`,
-        ),
+      out.fail(
+        "INVALID_ARGUMENT",
+        `The node (${getCurrentNodeUrl()}, from ${src("NODE_URL")}) is a P2P URI but P2P is disabled ` +
+          `(DISABLE_P2P=true, from ${src("DISABLE_P2P")}) — no command could reach it. ` +
+          `Change one of them (e.g. 'unsetConfig nodeUrl' or 'setNode <http-url>').`,
       );
+      out.end();
       process.exit(1);
     }
 
@@ -866,21 +930,19 @@ export async function createCLI() {
       // it is wasted work and, under DISABLE_P2P + a P2P node, a misleading error.
       const status = await validateNode(getCurrentNodeUrl());
       if (status) {
-        console.log(
+        out.info(
           chalk.green(
             `Using node ${getCurrentNodeUrl()} (version ${status.version})` +
               (wasHydrated("NODE_URL") ? " [from config file]" : ""),
           ),
         );
       } else {
-        console.error(
-          chalk.red(
-            `Node ${getCurrentNodeUrl()} is not reachable. Commands may fail.`,
-          ),
+        out.warn(
+          `Node ${getCurrentNodeUrl()} is not reachable. Commands may fail.`,
         );
       }
     } else if (!hasNode()) {
-      console.log(
+      out.info(
         chalk.yellow(
           "No Ocean Node configured. Run `setNode <nodeUrl>` to choose one — " +
             `only ${[...NODE_FREE_COMMANDS].join(", ")} are available until then.`,
@@ -905,6 +967,10 @@ export async function createCLI() {
   // reports it in red and keeps the REPL alive; in one-shot mode main() reports it and
   // exits 1, so scripts see a non-zero status.
   program.hook("preAction", (_thisCommand, actionCommand) => {
+    out.begin(
+      actionCommand.opts().outputFormat as OutputFormat,
+      actionCommand.name(),
+    );
     // actionCommand.name() is the canonical name, so aliases resolve for free.
     if (!hasNode() && !NODE_FREE_COMMANDS.has(actionCommand.name())) {
       throw new Error(
@@ -920,7 +986,11 @@ export async function createCLI() {
     .alias("h")
     .description("Display help for all commands")
     .action(() => {
-      console.log(formatGroupedHelp(program));
+      // Human-only text; straight to stdout so the JSON safety net never diverts it.
+      process.stdout.write(formatGroupedHelp(program) + "\n");
+      // Even under --output-format json this command is text-only; suppress the trailing
+      // JSON envelope so stdout isn't help text followed by an envelope.
+      out.suppressEnvelope();
     });
 
   // setNode command. The switch itself never touches the RPC/signer: choosing a node is
@@ -956,22 +1026,23 @@ export async function createCLI() {
           );
         }
         target = favourites[idx].node;
-        console.log(chalk.cyan(`Favourite #${idx + 1}: ${target}`));
+        out.info(chalk.cyan(`Favourite #${idx + 1}: ${target}`));
       }
       const previous = getCurrentNodeUrl();
       if (target === previous) {
-        console.log(chalk.green(`Node ${target} is already the active one.`));
+        out.result({ node: target, alreadyActive: true }, () =>
+          chalk.green(`Node ${target} is already the active one.`),
+        );
         return;
       }
 
       const status = await validateNode(target);
       if (!status) {
-        console.error(
-          chalk.red(
-            previous
-              ? `Cannot reach ${target}. Keeping current node: ${previous}`
-              : `Cannot reach ${target}. Still no node set.`,
-          ),
+        out.fail(
+          "NODE_UNREACHABLE",
+          previous
+            ? `Cannot reach ${target}. Keeping current node: ${previous}`
+            : `Cannot reach ${target}. Still no node set.`,
         );
         return;
       }
@@ -981,20 +1052,18 @@ export async function createCLI() {
       // clear the env id in one write so a failure can't leave a mismatched pair.
       const saved = setCurrentNode(target, null);
       warnIfEnvShadows("NODE_URL", target);
-      if (saved) {
-        console.log(
-          chalk.green(`Using node: ${target} (version ${status.version})`),
-        );
-      } else {
-        // setCurrentNode applied the switch to this session but could not persist it
-        // (updateConfigFile already said why) — don't report it as a saved selection.
-        console.log(
-          chalk.yellow(
-            `Using node (this session only): ${target} (version ${status.version}) — ` +
-              "could not save it to the config file, so it won't be remembered after a restart.",
-          ),
-        );
-      }
+      out.result(
+        { node: target, version: status.version, saved, previous: previous || null },
+        () =>
+          saved
+            ? chalk.green(`Using node: ${target} (version ${status.version})`)
+            : // setCurrentNode applied the switch to this session but could not persist it
+              // (updateConfigFile already said why) — don't report it as a saved selection.
+              chalk.yellow(
+                `Using node (this session only): ${target} (version ${status.version}) — ` +
+                  "could not save it to the config file, so it won't be remembered after a restart.",
+              ),
+      );
 
       // chainId comes from RPC, not from the node, so the two can disagree. The switch
       // is already committed at this point, so this is a courtesy warning only — bound
@@ -1010,10 +1079,8 @@ export async function createCLI() {
             }),
           ]);
           if (!chainIds.includes(String(chainId))) {
-            console.log(
-              chalk.yellow(
-                `Warning: this node serves chain(s) ${chainIds.join(", ")} but RPC is on chain ${chainId}. Commands may fail.`,
-              ),
+            out.warn(
+              `Warning: this node serves chain(s) ${chainIds.join(", ")} but RPC is on chain ${chainId}. Commands may fail.`,
             );
           }
         } catch {
@@ -1043,10 +1110,9 @@ export async function createCLI() {
       const raw = nodeEnv.replace(/^\s*Node\+env:\s*/i, "").trim();
       const sep = raw.indexOf("|");
       if (sep <= 0 || sep === raw.length - 1) {
-        console.error(
-          chalk.red(
-            "Expected a 'node|env' token (node, a '|', then the compute env id), e.g. 16Uiu2…|0xabc…-0xdef…",
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Expected a 'node|env' token (node, a '|', then the compute env id), e.g. 16Uiu2…|0xabc…-0xdef…",
         );
         return;
       }
@@ -1056,12 +1122,11 @@ export async function createCLI() {
       const status = await validateNode(target);
       if (!status) {
         const previous = getCurrentNodeUrl();
-        console.error(
-          chalk.red(
-            previous
-              ? `Cannot reach ${target}. Keeping current node: ${previous} (env unchanged)`
-              : `Cannot reach ${target}. Still no node set.`,
-          ),
+        out.fail(
+          "NODE_UNREACHABLE",
+          previous
+            ? `Cannot reach ${target}. Keeping current node: ${previous} (env unchanged)`
+            : `Cannot reach ${target}. Still no node set.`,
         );
         return;
       }
@@ -1070,27 +1135,31 @@ export async function createCLI() {
       const saved = setCurrentNode(target, envId);
       warnIfEnvShadows("NODE_URL", target);
       warnIfEnvShadows("COMPUTE_ENV_ID", envId);
-      if (saved) {
-        console.log(
-          chalk.green(
-            `Using node: ${target} (version ${status.version})\nUsing compute env: ${envId}`,
-          ),
-        );
-      } else {
-        // Applied to this session but not persisted (updateConfigFile already said why) —
-        // don't report it as a saved selection.
-        console.log(
-          chalk.yellow(
-            `Using node (this session only): ${target} (version ${status.version})\n` +
-              `Using compute env (this session only): ${envId}\n` +
-              "Could not save this selection to the config file, so it won't be remembered after a restart.",
-          ),
-        );
-      }
-      console.log(
-        chalk.yellow(
-          "startCompute / startFreeCompute will use this env by default (override with --env).",
-        ),
+      out.result(
+        { node: target, version: status.version, computeEnvId: envId, saved },
+        () => {
+          const lines = saved
+            ? [
+                chalk.green(
+                  `Using node: ${target} (version ${status.version})\nUsing compute env: ${envId}`,
+                ),
+              ]
+            : [
+                // Applied to this session but not persisted (updateConfigFile already said why)
+                // — don't report it as a saved selection.
+                chalk.yellow(
+                  `Using node (this session only): ${target} (version ${status.version})\n` +
+                    `Using compute env (this session only): ${envId}\n` +
+                    "Could not save this selection to the config file, so it won't be remembered after a restart.",
+                ),
+              ];
+          lines.push(
+            chalk.yellow(
+              "startCompute / startFreeCompute will use this env by default (override with --env).",
+            ),
+          );
+          return lines.join("\n");
+        },
       );
     });
 
@@ -1102,23 +1171,27 @@ export async function createCLI() {
     .action(async () => {
       const current = getCurrentNodeUrl();
       if (!current) {
-        console.log(
-          chalk.yellow(
-            "No Ocean Node set. Run `setNode <nodeUrl>` to pick one.",
-          ),
+        out.result({ node: null }, () =>
+          chalk.yellow("No Ocean Node set. Run `setNode <nodeUrl>` to pick one."),
         );
         return;
       }
-      console.log(`Current Ocean Node: ${current}`);
       const envId = getCurrentEnvId();
-      if (envId) {
-        console.log(`Selected compute env: ${envId}`);
-      }
+      const lines: string[] = [`Current Ocean Node: ${current}`];
+      if (envId) lines.push(`Selected compute env: ${envId}`);
       // Best effort: a node that is down must not fail the command.
       const status = await validateNode(current);
+      const data: Record<string, unknown> = {
+        node: current,
+        computeEnvId: envId || null,
+        reachable: !!status,
+      };
       if (status) {
         const nodeChains = nodeChainIds(status);
-        console.log(
+        const subsidy = nodeSubsidyInfo(status);
+        data.version = status.version;
+        data.chains = nodeChains;
+        lines.push(
           `Version: ${status.version}, chain(s): ${nodeChains.join(", ") || "none"}`,
         );
         // Cross-reference the node's served chains with the RPC registry, surfacing any
@@ -1127,15 +1200,15 @@ export async function createCLI() {
           loadRegistry();
           const missing = nodeChains.filter((c) => !hasChain(Number(c)));
           const configured = nodeChains.filter((c) => hasChain(Number(c)));
+          data.rpcConfiguredChains = configured;
+          data.rpcMissingChains = missing;
           if (configured.length) {
-            console.log(
-              chalk.green(
-                `  RPC configured for chain(s): ${configured.join(", ")}`,
-              ),
+            lines.push(
+              chalk.green(`  RPC configured for chain(s): ${configured.join(", ")}`),
             );
           }
           if (missing.length) {
-            console.log(
+            lines.push(
               chalk.yellow(
                 `  No RPC configured for node chain(s): ${missing.join(
                   ", ",
@@ -1146,10 +1219,12 @@ export async function createCLI() {
         } catch {
           // RPC not configured / unavailable — the node info above is still useful.
         }
-        printSubsidyInfo(nodeSubsidyInfo(status));
+        data.subsidy = subsidy;
+        lines.push(renderSubsidyInfo(subsidy));
       } else {
-        console.log(chalk.yellow("Node is not reachable right now."));
+        lines.push(chalk.yellow("Node is not reachable right now."));
       }
+      out.result(data, () => lines.join("\n"));
     });
 
   // getNodeSubsidyProviders command — show the subsidy-provider contracts the current node
@@ -1165,20 +1240,20 @@ export async function createCLI() {
     .action(async () => {
       const current = getCurrentNodeUrl();
       if (!current) {
-        console.log(
-          chalk.yellow(
-            "No Ocean Node set. Run `setNode <nodeUrl>` to pick one.",
-          ),
+        out.result({ node: null }, () =>
+          chalk.yellow("No Ocean Node set. Run `setNode <nodeUrl>` to pick one."),
         );
         return;
       }
       const status = await validateNode(current);
       if (!status) {
-        console.log(chalk.yellow("Node is not reachable right now."));
+        out.fail("NODE_UNREACHABLE", "Node is not reachable right now.");
         return;
       }
-      console.log(`Ocean Node: ${current}`);
-      printSubsidyInfo(nodeSubsidyInfo(status));
+      const subsidy = nodeSubsidyInfo(status);
+      out.result({ node: current, subsidy }, () =>
+        [`Ocean Node: ${current}`, renderSubsidyInfo(subsidy)].join("\n"),
+      );
     });
 
   // getNodeSubsidyStatus command — read-only, provider-agnostic subsidy report for a token on a
@@ -1321,42 +1396,57 @@ export async function createCLI() {
         description,
       );
       if (!saved) {
-        console.error(
-          chalk.red("Subsidy provider was not saved (see the warning above)."),
+        out.fail(
+          "IO_ERROR",
+          "Subsidy provider was not saved (see the warning above).",
         );
         return;
       }
       const descr = description ? ` — ${description}` : "";
-      if (result === "added") {
-        console.log(
-          chalk.green(
-            `Saved subsidy provider #${index + 1} on chain ${chainId}: ${address}${descr}${
-              enabled ? "" : " (disabled)"
-            }`,
-          ),
-        );
-      } else if (result === "updated") {
-        console.log(
-          chalk.green(
-            `Updated the description of subsidy provider #${
-              index + 1
-            } on chain ${chainId}: ${address} — ${description}`,
-          ),
-        );
-      } else {
-        console.log(
-          `Subsidy provider #${index + 1} already saved on chain ${chainId}: ${address}${
-            enabled ? "" : " (disabled)"
-          }`,
-        );
-      }
-      if (result !== "unchanged") {
-        console.log(
-          chalk.gray(
-            `Toggle it with: toggleSubsidyProvider ${chainId} ${index + 1}`,
-          ),
-        );
-      }
+      out.result(
+        {
+          chainId,
+          address,
+          description: description || undefined,
+          index,
+          enabled,
+          result,
+        },
+        () => {
+          const lines: string[] = [];
+          if (result === "added") {
+            lines.push(
+              chalk.green(
+                `Saved subsidy provider #${index + 1} on chain ${chainId}: ${address}${descr}${
+                  enabled ? "" : " (disabled)"
+                }`,
+              ),
+            );
+          } else if (result === "updated") {
+            lines.push(
+              chalk.green(
+                `Updated the description of subsidy provider #${
+                  index + 1
+                } on chain ${chainId}: ${address} — ${description}`,
+              ),
+            );
+          } else {
+            lines.push(
+              `Subsidy provider #${index + 1} already saved on chain ${chainId}: ${address}${
+                enabled ? "" : " (disabled)"
+              }`,
+            );
+          }
+          if (result !== "unchanged") {
+            lines.push(
+              chalk.gray(
+                `Toggle it with: toggleSubsidyProvider ${chainId} ${index + 1}`,
+              ),
+            );
+          }
+          return lines.join("\n");
+        },
+      );
     });
 
   program
@@ -1369,6 +1459,9 @@ export async function createCLI() {
     .option("-c, --chainId <id>", "Show only this chain")
     .action(async (chainIdArg, options) => {
       const only = options.chainId ?? chainIdArg;
+      const footer = chalk.gray(
+        "Use `toggleSubsidyProvider <chainId> <number|address>` to enable/disable, `removeSubsidyProvider <chainId> <number|address>` to delete. Enabled entries are used automatically by startCompute / startService unless you pass --subsidyProviders.",
+      );
       if (only !== undefined) {
         const id = Number(only);
         if (!Number.isInteger(id) || id <= 0) {
@@ -1376,36 +1469,38 @@ export async function createCLI() {
         }
         const list = listSubsidyProviders(id);
         if (list.length === 0) {
-          console.log(
+          // Same schema as the populated case below (subsidyProviders keyed by chainId), so
+          // a client reads one consistent shape whether or not providers exist.
+          out.result({ subsidyProviders: { [String(id)]: [] } }, () =>
             chalk.yellow(
               `No subsidy providers saved for chain ${id}. Add one with \`addSubsidyProvider ${id} <address>\`.`,
             ),
           );
           return;
         }
-        printSubsidyProviderChain(id, list);
-      } else {
-        const all = listAllSubsidyProviders();
-        const chainIds = Object.keys(all);
-        if (chainIds.length === 0) {
-          console.log(
-            chalk.yellow(
-              "No subsidy providers saved. Add one with `addSubsidyProvider <chainId> <address>`.",
-            ),
-          );
-          return;
-        }
-        for (const cid of chainIds
-          .map((c) => Number(c))
-          .sort((a, b) => a - b)) {
-          printSubsidyProviderChain(cid, all[String(cid)]);
-        }
+        out.result({ subsidyProviders: { [String(id)]: list } }, () =>
+          [renderSubsidyProviderChain(id, list), footer].join("\n"),
+        );
+        return;
       }
-      console.log(
-        chalk.gray(
-          "Use `toggleSubsidyProvider <chainId> <number|address>` to enable/disable, `removeSubsidyProvider <chainId> <number|address>` to delete. Enabled entries are used automatically by startCompute / startService unless you pass --subsidyProviders.",
-        ),
-      );
+      const all = listAllSubsidyProviders();
+      const chainIds = Object.keys(all);
+      if (chainIds.length === 0) {
+        out.result({ subsidyProviders: {} }, () =>
+          chalk.yellow(
+            "No subsidy providers saved. Add one with `addSubsidyProvider <chainId> <address>`.",
+          ),
+        );
+        return;
+      }
+      out.result({ subsidyProviders: all }, () => {
+        const lines: string[] = [];
+        for (const cid of chainIds.map((c) => Number(c)).sort((a, b) => a - b)) {
+          lines.push(renderSubsidyProviderChain(cid, all[String(cid)]));
+        }
+        lines.push(footer);
+        return lines.join("\n");
+      });
     });
 
   program
@@ -1428,27 +1523,31 @@ export async function createCLI() {
       }
       const { removed, saved } = removeSubsidyProvider(chainId, String(ref));
       if (removed === null) {
-        console.error(
-          chalk.red(
-            `No saved subsidy provider matches "${ref}" on chain ${chainId}. Run listSubsidyProviders ${chainId} to see them.`,
-          ),
+        out.fail(
+          "NOT_FOUND",
+          `No saved subsidy provider matches "${ref}" on chain ${chainId}. Run listSubsidyProviders ${chainId} to see them.`,
         );
         return;
       }
       if (!saved) {
-        console.error(
-          chalk.red(
-            "Subsidy provider was not removed (see the warning above).",
-          ),
+        out.fail(
+          "IO_ERROR",
+          "Subsidy provider was not removed (see the warning above).",
         );
         return;
       }
-      console.log(
-        chalk.green(
-          `Removed subsidy provider on chain ${chainId}: ${removed.address}${
-            removed.description ? ` — ${removed.description}` : ""
-          }`,
-        ),
+      out.result(
+        {
+          chainId,
+          address: removed.address,
+          description: removed.description,
+        },
+        () =>
+          chalk.green(
+            `Removed subsidy provider on chain ${chainId}: ${removed.address}${
+              removed.description ? ` — ${removed.description}` : ""
+            }`,
+          ),
       );
     });
 
@@ -1489,39 +1588,34 @@ export async function createCLI() {
         state,
       );
       if (entry === null) {
-        console.error(
-          chalk.red(
-            `No saved subsidy provider matches "${ref}" on chain ${chainId}. Run listSubsidyProviders ${chainId} to see them.`,
-          ),
+        out.fail(
+          "NOT_FOUND",
+          `No saved subsidy provider matches "${ref}" on chain ${chainId}. Run listSubsidyProviders ${chainId} to see them.`,
         );
         return;
       }
       if (!saved) {
-        console.error(
-          chalk.red(
-            "Subsidy provider was not updated (see the warning above).",
-          ),
+        out.fail(
+          "IO_ERROR",
+          "Subsidy provider was not updated (see the warning above).",
         );
         return;
       }
-      if (enabled) {
-        console.log(
-          chalk.green(
-            `Enabled subsidy provider on chain ${chainId}: ${entry.address}`,
+      out.result({ chainId, address: entry.address, enabled }, () => {
+        const lines = [
+          enabled
+            ? chalk.green(
+                `Enabled subsidy provider on chain ${chainId}: ${entry.address}`,
+              )
+            : chalk.yellow(
+                `Disabled subsidy provider on chain ${chainId}: ${entry.address}`,
+              ),
+          chalk.gray(
+            "Enabled entries are used by startCompute / startService unless you pass --subsidyProviders.",
           ),
-        );
-      } else {
-        console.log(
-          chalk.yellow(
-            `Disabled subsidy provider on chain ${chainId}: ${entry.address}`,
-          ),
-        );
-      }
-      console.log(
-        chalk.gray(
-          "Enabled entries are used by startCompute / startService unless you pass --subsidyProviders.",
-        ),
-      );
+        ];
+        return lines.join("\n");
+      });
     });
 
   // ---------------------------------------------------------------------------
@@ -1562,13 +1656,29 @@ export async function createCLI() {
       }
       try {
         await addChain(id, urls);
-        console.log(
-          chalk.green(
-            `Chain ${id} registered with ${urls.length} URL(s). Configured chains: ${configuredChainList()}.`,
-          ),
+        // Report the URLs the registry actually accepted (addChain may drop invalid or
+        // duplicate ones), read back from the registry, then redacted — not the raw input.
+        const accepted =
+          listChains().find((c) => c.chainId === id)?.urls ?? urls;
+        out.result(
+          {
+            chainId: id,
+            // Redact credentials embedded in RPC URLs; the registry keeps the real URLs.
+            urls: accepted.map(redactRpcUrl),
+            configuredChains: listChains().map((c) => c.chainId),
+          },
+          () =>
+            chalk.green(
+              `Chain ${id} registered with ${accepted.length} URL(s). Configured chains: ${configuredChainList()}.`,
+            ),
         );
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        // addChain verifies each URL against its RPC; the failure can embed the URL
+        // (with credentials) in its message/fields. Redact using the known URLs, and
+        // attach only a safe detail field (never the raw error object).
+        out.fail("INVALID_ARGUMENT", redactUrlsInText((e as Error).message, urls), {
+          chainId: id,
+        });
       }
     });
 
@@ -1588,13 +1698,15 @@ export async function createCLI() {
       }
       try {
         removeChain(id);
-        console.log(
-          chalk.green(
-            `Chain ${id} removed. Configured chains: ${configuredChainList()}.`,
-          ),
+        out.result(
+          { chainId: id, configuredChains: listChains().map((c) => c.chainId) },
+          () =>
+            chalk.green(
+              `Chain ${id} removed. Configured chains: ${configuredChainList()}.`,
+            ),
         );
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        out.fail("INVALID_ARGUMENT", (e as Error).message, e);
       }
     });
 
@@ -1610,7 +1722,8 @@ export async function createCLI() {
       await getActiveChainId().catch(() => undefined);
       const chains = listChains();
       if (chains.length === 0) {
-        console.log(chalk.yellow("No RPC chains configured."));
+        out.info(chalk.yellow("No RPC chains configured."));
+        out.result({ chains: [], defaultChainId: null, nodeChainsWithoutRpc: [] });
         return;
       }
       // Best-effort: cross-reference the node's served chains, if a node is set.
@@ -1621,30 +1734,41 @@ export async function createCLI() {
         if (status) nodeChains = nodeChainIds(status).map((c) => Number(c));
       }
       const def = resolveDefaultChain(nodeChains);
-      console.log(chalk.bold("Configured RPC chains:"));
+      out.info(chalk.bold("Configured RPC chains:"));
       for (const { chainId, urls } of chains) {
         const marks: string[] = [];
         if (chainId === def) marks.push(chalk.green("default"));
         if (nodeChains.includes(chainId)) marks.push("served by node");
         const suffix = marks.length ? `  [${marks.join(", ")}]` : "";
-        console.log(`  ${chainId}${suffix}`);
-        for (const u of urls) console.log(`      ${u}`);
+        out.info(`  ${chainId}${suffix}`);
+        // Redact credentials embedded in RPC URLs, matching getConfig's renderRpcSection.
+        for (const u of urls) out.info(`      ${redactRpcUrl(u)}`);
       }
       const nodeMissing = nodeChains.filter((c) => !hasChain(c));
       if (nodeMissing.length) {
-        console.log(
+        out.info(
           chalk.yellow(
             `Node serves chain(s) with no configured RPC: ${nodeMissing.join(", ")}.`,
           ),
         );
       }
       if (def === undefined) {
-        console.log(
+        out.info(
           chalk.yellow(
             "No default chain set — chain-explicit commands need --chainId. Set one with 'setChain <chainId>'.",
           ),
         );
       }
+      out.result({
+        chains: chains.map(({ chainId, urls }) => ({
+          chainId,
+          // Redact credentials embedded in RPC URLs; the registry keeps the real URLs.
+          urls: urls.map(redactRpcUrl),
+          isDefault: chainId === def,
+        })),
+        defaultChainId: def ?? null,
+        nodeChainsWithoutRpc: nodeMissing,
+      });
     });
 
   program
@@ -1665,9 +1789,10 @@ export async function createCLI() {
       }
       try {
         setDefaultChainId(id);
-        console.log(chalk.green(`Default chain is now ${id}.`));
+        out.info(chalk.green(`Default chain is now ${id}.`));
+        out.result({ defaultChainId: id, configured: listChains().map((c) => c.chainId) });
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        out.fail("INVALID_ARGUMENT", errMsg(e), e);
       }
     });
 
@@ -1680,14 +1805,18 @@ export async function createCLI() {
       await getActiveChainId().catch(() => undefined);
       const def = getDefaultChainId();
       if (def !== undefined) {
-        console.log(`Default chain: ${def}`);
+        out.info(`Default chain: ${def}`);
       } else {
-        console.log(
+        out.info(
           chalk.yellow(
             `No default chain set. Configured chains: ${configuredChainList()}. Set one with 'setChain <chainId>'.`,
           ),
         );
       }
+      out.result({
+        defaultChainId: def ?? null,
+        configured: listChains().map((c) => c.chainId),
+      });
     });
 
   // ----- Configuration file commands (getConfig / setConfig / unsetConfig) -----
@@ -1719,19 +1848,6 @@ export async function createCLI() {
     const label = "subsidyProviders".padEnd(26);
     if (total === 0) return `  ${label}(none)`;
     return `  ${label}${`${total} saved on ${chains.length} chain(s) (run listSubsidyProviders)`.padEnd(32)}${chalk.gray("[file]")}`;
-  };
-
-  // Print every chain's saved subsidy providers (for `getConfig subsidyProviders`).
-  const printAllSubsidyProviders = (): void => {
-    const all = listAllSubsidyProviders();
-    const chains = Object.keys(all)
-      .map((c) => Number(c))
-      .sort((a, b) => a - b);
-    if (chains.length === 0) {
-      console.log(chalk.yellow("No subsidy providers saved."));
-      return;
-    }
-    for (const cid of chains) printSubsidyProviderChain(cid, all[String(cid)]);
   };
 
   // One setting line (+ an optional "config file has: … (overridden by env)" line).
@@ -1839,9 +1955,39 @@ export async function createCLI() {
     .action(async (keyArg, options) => {
       const file = readConfigFile();
       const key = options.key || keyArg;
+      // Structured RPC view (chainId → urls), redacted like the human output so API keys
+      // embedded in URLs never leak into the JSON envelope either.
+      const rpcData = (): { chainId: number | null; urls: string[] }[] => {
+        try {
+          loadRegistry();
+        } catch {
+          /* malformed env RPC is reported at startup */
+        }
+        try {
+          const chains = listChains();
+          // Mirror the human output: a legacy single env URL whose chainId has not been
+          // probed yet shows as pending (unknown chainId) rather than an empty list — and
+          // without performing a network probe here.
+          if (
+            chains.length === 0 &&
+            process.env.RPC &&
+            envRpcChainIds().size === 0
+          ) {
+            return [{ chainId: null, urls: [redactRpcUrl(process.env.RPC)] }];
+          }
+          return chains.map((c) => ({
+            chainId: c.chainId,
+            urls: c.urls.map(redactRpcUrl),
+          }));
+        } catch {
+          return [];
+        }
+      };
       if (key) {
         if (key === "rpc") {
-          for (const line of renderRpcSection(file)) console.log(line);
+          out.result({ rpc: rpcData() }, () =>
+            renderRpcSection(file).join("\n"),
+          );
           return;
         }
         if (key === "defaultChainId") {
@@ -1852,22 +1998,40 @@ export async function createCLI() {
           } catch {
             /* a malformed env RPC is reported at startup; show what we can */
           }
-          console.log(renderDefaultChainLine(file));
+          out.result({ defaultChainId: getDefaultChainId() ?? null }, () =>
+            renderDefaultChainLine(file),
+          );
           return;
         }
         if (key === "favouriteNodes") {
-          console.log(favouriteSummaryLine());
+          out.result({ favouriteNodes: listFavouriteNodes() }, () =>
+            favouriteSummaryLine(),
+          );
           return;
         }
         if (key === "subsidyProviders") {
-          printAllSubsidyProviders();
+          const all = listAllSubsidyProviders();
+          const chains = Object.keys(all)
+            .map((c) => Number(c))
+            .sort((a, b) => a - b);
+          out.result({ subsidyProviders: all }, () =>
+            chains.length === 0
+              ? chalk.yellow("No subsidy providers saved.")
+              : chains
+                  .map((cid) =>
+                    renderSubsidyProviderChain(cid, all[String(cid)]),
+                  )
+                  .join("\n"),
+          );
           return;
         }
         const entry = findConfigKey(key);
         if (!entry) {
           throw knownConfigKeyError(key);
         }
-        for (const line of renderSettingLines(entry)) console.log(line);
+        out.result(describeSetting(entry, file), () =>
+          renderSettingLines(entry).join("\n"),
+        );
         return;
       }
 
@@ -1883,15 +2047,35 @@ export async function createCLI() {
       const fromEnv = process.env.OCEANCLI_CONFIG_PATH
         ? " [from OCEANCLI_CONFIG_PATH]"
         : "";
-      console.log(`Config file: ${configFilePath()} ${statusSuffix}${fromEnv}`);
-      for (const entry of CONFIG_KEYS) {
-        for (const line of renderSettingLines(entry)) console.log(line);
-      }
-      for (const line of renderRpcSection(file)) console.log(line);
-      console.log(renderDefaultChainLine(file));
-      console.log(favouriteSummaryLine());
-      console.log(subsidySummaryLine());
-      console.log(signerLine());
+      // Structured: every setting's resolved view (source/value), plus rpc/default/lists.
+      // Signer secrets are never included — only whether one is present and from where.
+      const signerSource = process.env.PRIVATE_KEY
+        ? "env:PRIVATE_KEY"
+        : process.env.MNEMONIC
+          ? "env:MNEMONIC"
+          : "none";
+      const data = {
+        configFile: configFilePath(),
+        configFileStatus: status,
+        settings: CONFIG_KEYS.map((entry) => describeSetting(entry, file)),
+        rpc: rpcData(),
+        defaultChainId: getDefaultChainId() ?? null,
+        favouriteNodes: listFavouriteNodes(),
+        subsidyProviders: listAllSubsidyProviders(),
+        signerSource,
+      };
+      out.result(data, () => {
+        const lines = [
+          `Config file: ${configFilePath()} ${statusSuffix}${fromEnv}`,
+        ];
+        for (const entry of CONFIG_KEYS) lines.push(...renderSettingLines(entry));
+        lines.push(...renderRpcSection(file));
+        lines.push(renderDefaultChainLine(file));
+        lines.push(favouriteSummaryLine());
+        lines.push(subsidySummaryLine());
+        lines.push(signerLine());
+        return lines.join("\n");
+      });
     });
 
   program
@@ -1968,14 +2152,44 @@ export async function createCLI() {
       }
       if (entry.key === "addressFile") clearConfigCache();
       if (ok) {
-        console.log(
-          chalk.green(
-            `${entry.key} = ${envStr} (saved to ${configFilePath()})`,
-          ),
+        out.result(
+          {
+            key: entry.key,
+            value: envStr,
+            savedTo: configFilePath(),
+            takesEffectNextStart: !!entry.nextStart,
+          },
+          () => {
+            const lines = [
+              chalk.green(`${entry.key} = ${envStr} (saved to ${configFilePath()})`),
+            ];
+            if (entry.nextStart) {
+              lines.push(
+                chalk.yellow(
+                  "This setting takes effect the next time the CLI starts.",
+                ),
+              );
+            }
+            return lines.join("\n");
+          },
         );
-        if (entry.nextStart) {
-          console.log(
-            chalk.yellow("This setting takes effect the next time the CLI starts."),
+      } else {
+        // A live (non-nextStart) setting with no env override was already applied to
+        // process.env above, so the write failure still changed this session — say so,
+        // so a REPL user knows subsequent commands use the new value.
+        const sessionChanged = !isEnvProvided(entry.env) && !entry.nextStart;
+        out.fail(
+          "IO_ERROR",
+          `Could not save ${entry.key} to ${configFilePath()}.`,
+          sessionChanged
+            ? { sessionValue: envStr, persisted: false }
+            : undefined,
+        );
+        if (sessionChanged) {
+          out.info(
+            chalk.yellow(
+              `${entry.key} = ${envStr} is active for THIS session only — it was not saved and won't survive a restart.`,
+            ),
           );
         }
       }
@@ -2017,35 +2231,75 @@ export async function createCLI() {
         deleteFileValue(f, entry.key);
         if (entry.key === "nodeUrl") delete f.computeEnvId;
       });
-      if (!isEnvProvided(entry.env)) {
+      const envStillSet = isEnvProvided(entry.env);
+      if (!envStillSet) {
         delete process.env[entry.env];
         // Clearing nodeUrl also drops the remembered compute env — but not if the
         // user's environment set COMPUTE_ENV_ID (that stays in effect).
         if (entry.key === "nodeUrl" && !isEnvProvided("COMPUTE_ENV_ID")) {
           delete process.env.COMPUTE_ENV_ID;
         }
-      } else {
-        console.log(
-          chalk.yellow(
-            `${entry.env} is still set in your environment and stays in effect.`,
-          ),
-        );
       }
       if (entry.key === "addressFile") clearConfigCache();
-      if (removed) {
-        console.log(chalk.green(`${entry.key} removed from ${configFilePath()}.`));
-      } else {
-        // updateConfigFile already warned why it could not write; don't claim a
-        // persistent removal. The session env change above still applies.
-        console.log(
-          chalk.yellow(
-            `${entry.key} cleared for this session only — the config file was not updated.`,
-          ),
-        );
-      }
-      if (entry.key === "nodeUrl" && !hasNode()) {
-        console.log(
-          chalk.yellow("No Ocean Node set. Run `setNode <nodeUrl>` to pick one."),
+      const noNode = entry.key === "nodeUrl" && !hasNode();
+      out.result(
+        {
+          key: entry.key,
+          removedFromFile: !!removed,
+          envStillSet,
+          ...(envStillSet ? { env: entry.env } : {}),
+          noNode,
+        },
+        () => {
+          const lines: string[] = [];
+          if (envStillSet) {
+            lines.push(
+              chalk.yellow(
+                `${entry.env} is still set in your environment and stays in effect.`,
+              ),
+            );
+          }
+          if (removed) {
+            lines.push(
+              chalk.green(`${entry.key} removed from ${configFilePath()}.`),
+            );
+          } else if (envStillSet) {
+            // The file write failed AND the env override still wins, so nothing changed —
+            // don't claim a session-only removal.
+            lines.push(
+              chalk.yellow(
+                `No change: the config file was not updated and ${entry.env} still overrides it in your environment.`,
+              ),
+            );
+          } else {
+            // updateConfigFile already warned why it could not write; don't claim a
+            // persistent removal. The session env change above still applies.
+            lines.push(
+              chalk.yellow(
+                `${entry.key} cleared for this session only — the config file was not updated.`,
+              ),
+            );
+          }
+          if (noNode) {
+            lines.push(
+              chalk.yellow(
+                "No Ocean Node set. Run `setNode <nodeUrl>` to pick one.",
+              ),
+            );
+          }
+          return lines.join("\n");
+        },
+      );
+      // A false return from updateConfigFile is always a real persistence failure (path
+      // problem / unreadable / write threw) — never "already absent", which returns true.
+      // Record it so the envelope is ok:false instead of claiming the key was cleared; the
+      // session-state data above still reports whether an env override remains in effect.
+      if (!removed) {
+        out.fail(
+          "IO_ERROR",
+          envStillSet
+            ? `Could not persist removal of ${entry.key} to ${configFilePath()}, and ${entry.env} still overrides it in your environment — nothing changed.`
+            : `Could not persist removal of ${entry.key} to ${configFilePath()} — the change applies to this session only and will not survive a restart.`,
         );
       }
     });
@@ -2091,29 +2345,39 @@ export async function createCLI() {
       }
       const { result, index, saved } = addFavouriteNode(node, description);
       if (!saved) {
-        console.error(
-          chalk.red("Favourite node was not saved (see the warning above)."),
+        out.fail(
+          "IO_ERROR",
+          "Favourite node was not saved (see the warning above).",
         );
         return;
       }
-      if (result === "added") {
-        console.log(
-          chalk.green(
-            `Saved favourite #${index + 1}: ${node}${description ? ` — ${description}` : ""}`,
-          ),
-        );
-      } else if (result === "updated") {
-        console.log(
-          chalk.green(
-            `Updated the description of favourite #${index + 1}: ${node} — ${description}`,
-          ),
-        );
-      } else {
-        console.log(`Favourite #${index + 1} already saved: ${node}`);
-      }
-      if (result === "added" || result === "updated") {
-        console.log(chalk.gray(`Switch to it any time with: setNode ${index + 1}`));
-      }
+      out.result(
+        { node, description: description || undefined, index, result },
+        () => {
+          const lines: string[] = [];
+          if (result === "added") {
+            lines.push(
+              chalk.green(
+                `Saved favourite #${index + 1}: ${node}${description ? ` — ${description}` : ""}`,
+              ),
+            );
+          } else if (result === "updated") {
+            lines.push(
+              chalk.green(
+                `Updated the description of favourite #${index + 1}: ${node} — ${description}`,
+              ),
+            );
+          } else {
+            lines.push(`Favourite #${index + 1} already saved: ${node}`);
+          }
+          if (result === "added" || result === "updated") {
+            lines.push(
+              chalk.gray(`Switch to it any time with: setNode ${index + 1}`),
+            );
+          }
+          return lines.join("\n");
+        },
+      );
     });
 
   program
@@ -2124,29 +2388,43 @@ export async function createCLI() {
     .description("List your saved favourite nodes (use the number with setNode)")
     .action(async () => {
       const list = listFavouriteNodes();
+      const current = normalizeNodeRef(getCurrentNodeUrl() || "");
       if (list.length === 0) {
-        console.log(
+        out.result({ favouriteNodes: [] }, () =>
           chalk.yellow(
             "No favourite nodes saved. Add one with `addFavouriteNode <nodeUrl|peerId> [description]`.",
           ),
         );
         return;
       }
-      console.log(chalk.bold("Favourite nodes:"));
-      const current = normalizeNodeRef(getCurrentNodeUrl() || "");
-      list.forEach((entry, i) => {
-        const isCurrent =
-          current.length > 0 && normalizeNodeRef(entry.node) === current;
-        const marker = isCurrent ? ` ${chalk.green("[current]")}` : "";
-        console.log(`  ${i + 1}. ${entry.node}${marker}`);
-        if (entry.description) {
-          console.log(chalk.gray(`       ${entry.description}`));
-        }
-      });
-      console.log(
-        chalk.gray(
-          "Use `setNode <number>` to switch, `removeFavouriteNode <number|node>` to delete.",
-        ),
+      out.result(
+        {
+          favouriteNodes: list.map((entry, i) => ({
+            number: i + 1,
+            node: entry.node,
+            description: entry.description,
+            current:
+              current.length > 0 && normalizeNodeRef(entry.node) === current,
+          })),
+        },
+        () => {
+          const lines = [chalk.bold("Favourite nodes:")];
+          list.forEach((entry, i) => {
+            const isCurrent =
+              current.length > 0 && normalizeNodeRef(entry.node) === current;
+            const marker = isCurrent ? ` ${chalk.green("[current]")}` : "";
+            lines.push(`  ${i + 1}. ${entry.node}${marker}`);
+            if (entry.description) {
+              lines.push(chalk.gray(`       ${entry.description}`));
+            }
+          });
+          lines.push(
+            chalk.gray(
+              "Use `setNode <number>` to switch, `removeFavouriteNode <number|node>` to delete.",
+            ),
+          );
+          return lines.join("\n");
+        },
       );
     });
 
@@ -2170,23 +2448,25 @@ export async function createCLI() {
       }
       const { removed, saved } = removeFavouriteNode(String(ref));
       if (removed === null) {
-        console.error(
-          chalk.red(
-            `No favourite node matches "${ref}". Run listFavouriteNodes to see the saved ones.`,
-          ),
+        out.fail(
+          "NOT_FOUND",
+          `No favourite node matches "${ref}". Run listFavouriteNodes to see the saved ones.`,
         );
         return;
       }
       if (!saved) {
-        console.error(
-          chalk.red("Favourite node was not removed (see the warning above)."),
+        out.fail(
+          "IO_ERROR",
+          "Favourite node was not removed (see the warning above).",
         );
         return;
       }
-      console.log(
-        chalk.green(
-          `Removed favourite: ${removed.node}${removed.description ? ` — ${removed.description}` : ""}`,
-        ),
+      out.result(
+        { node: removed.node, description: removed.description },
+        () =>
+          chalk.green(
+            `Removed favourite: ${removed.node}${removed.description ? ` — ${removed.description}` : ""}`,
+          ),
       );
     });
 
@@ -2438,18 +2718,16 @@ export async function createCLI() {
         // value — maxJobDuration — shift up into this slot. Catch that early with an
         // actionable message instead of failing later with a misleading env error.
         if (!options.env && computeEnvId && /^\d+$/.test(computeEnvId.trim())) {
-          console.error(
-            chalk.red(
-              `"${computeEnvId}" looks like maxJobDuration, not a compute environment ID. ` +
-                "If you meant to use the env selected via setNodeEnv, pass the remaining values as named options " +
-                "(--maxJobDuration, --token, --resources). Otherwise provide the environment ID explicitly (--env <id>).",
-            ),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `"${computeEnvId}" looks like maxJobDuration, not a compute environment ID. ` +
+              "If you meant to use the env selected via setNodeEnv, pass the remaining values as named options " +
+              "(--maxJobDuration, --token, --resources). Otherwise provide the environment ID explicitly (--env <id>).",
           );
           return;
         }
         if (!dsDids || !aDid || !envId || !jobDuration || !token || !res) {
-          console.error(chalk.red("Missing required arguments"));
-          // process.exit(1);
+          out.fail("INVALID_ARGUMENT", "Missing required arguments");
           return;
         }
 
@@ -2467,11 +2745,10 @@ export async function createCLI() {
 
         // Optional check: serviceIds must match length if provided
         if (svArr && svArr.length !== dsCount) {
-          console.error(
-            chalk.red(
-              `Length mismatch: datasets=${dsCount} vs serviceIds=${svArr.length}. ` +
-                "If serviceIds is provided, it must match the dataset count (positional 1–1).",
-            ),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Length mismatch: datasets=${dsCount} vs serviceIds=${svArr.length}. ` +
+              "If serviceIds is provided, it must match the dataset count (positional 1–1).",
           );
           return;
         }
@@ -2486,8 +2763,10 @@ export async function createCLI() {
               ? parseSubsidyProviders(options.subsidyProviders)
               : file?.subsidyProviders;
         } catch (e) {
-          console.error(
-            chalk.red(`Invalid --subsidyProviders: ${(e as Error).message}`),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Invalid --subsidyProviders: ${(e as Error).message}`,
+            e,
           );
           return;
         }
@@ -2502,7 +2781,7 @@ export async function createCLI() {
         try {
           paymentChainId = resolveChainId(options.chainId ?? file?.chainId);
         } catch (e) {
-          console.error(chalk.red((e as Error).message));
+          out.fail("INVALID_ARGUMENT", (e as Error).message, e);
           return;
         }
 
@@ -2533,12 +2812,12 @@ export async function createCLI() {
         );
 
         if (!initResp) {
-          console.error(chalk.red("Initialization failed. Aborting."));
+          // initializeCompute already recorded the specific failure via out.fail.
           return;
         }
 
-        console.log(chalk.yellow("\n--- Payment Details ---"));
-        console.log(JSON.stringify(initResp, null, 2));
+        out.info(chalk.yellow("\n--- Payment Details ---"));
+        out.info(JSON.stringify(initResp, null, 2));
         // The payment token lives on the payment chain, which may differ from the active
         // chain — read its decimals with that chain's signer, not the default one.
         const paymentSigner = await commands.signerFor(paymentChainId);
@@ -2563,25 +2842,26 @@ export async function createCLI() {
             units.toString(),
           );
         const youPay = await toAmount(lockUnits - prefundedUnits);
-        console.log(chalk.yellow(`  total job cost: ${amount}`));
+        out.info(chalk.yellow(`  total job cost: ${amount}`));
         if (prefundedUnits > 0n) {
-          console.log(
+          out.info(
             chalk.green(
               `  prepaid subsidy covers: ${await toAmount(prefundedUnits)}`,
             ),
           );
         }
-        console.log(chalk.yellow(`  you pay: ${youPay}`));
+        out.info(chalk.yellow(`  you pay: ${youPay}`));
 
         const proceed = options.accept ?? file?.accept;
         if (!proceed) {
-          if (!process.stdin.isTTY) {
-            console.error(
-              chalk.red(
-                'Cannot prompt for confirmation (non-TTY). Use "--accept true" to skip.',
-              ),
+          // Never prompt when we cannot read an answer (non-TTY) or when stdout must stay
+          // a clean JSON document: require --accept instead.
+          if (!process.stdin.isTTY || out.isJson()) {
+            out.fail(
+              "CONFIRMATION_REQUIRED",
+              'Cannot prompt for confirmation (non-TTY or JSON output). Use "--accept true" to skip.',
             );
-            process.exit(1);
+            return;
           }
           const rl = createInterface({ input, output: stdout });
           const confirmation = await rl.question(
@@ -2592,11 +2872,11 @@ export async function createCLI() {
             confirmation.toLowerCase() !== "y" &&
             confirmation.toLowerCase() !== "yes"
           ) {
-            console.log(chalk.red("Compute job canceled by user."));
+            out.fail("CANCELLED", "Compute job canceled by user.");
             return;
           }
         } else {
-          console.log(chalk.cyan("Auto-confirm enabled with --yes flag."));
+          out.info(chalk.cyan("Auto-confirm enabled with --yes flag."));
         }
 
         const computeArgs = [
@@ -2613,6 +2893,7 @@ export async function createCLI() {
           algoSvcId,
         ];
 
+        // computeStart owns the result (out.result with the job / out.fail on failure).
         const started = await commands.computeStart(
           computeArgs,
           paymentChainId,
@@ -2620,7 +2901,7 @@ export async function createCLI() {
           prefundedUnits,
         );
         if (started) {
-          console.log(chalk.green("Compute job started successfully."));
+          out.info(chalk.green("Compute job started successfully."));
         }
       },
     );
@@ -2718,8 +2999,7 @@ export async function createCLI() {
         }
 
         if (!dsDids || !aDid || !envId) {
-          console.error(chalk.red("Missing required arguments"));
-          // process.exit(1);
+          out.fail("INVALID_ARGUMENT", "Missing required arguments");
           return;
         }
 
@@ -2737,11 +3017,10 @@ export async function createCLI() {
 
         // Optional check: serviceIds must match length if provided
         if (svArr && svArr.length !== dsCount) {
-          console.error(
-            chalk.red(
-              `Length mismatch: datasets=${dsCount} vs serviceIds=${svArr.length}. ` +
-                "If serviceIds is provided, it must match the dataset count (positional 1–1).",
-            ),
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Length mismatch: datasets=${dsCount} vs serviceIds=${svArr.length}. ` +
+              "If serviceIds is provided, it must match the dataset count (positional 1–1).",
           );
           return;
         }
@@ -3298,16 +3577,16 @@ export async function createCLI() {
       const image = options.image ?? file?.image;
 
       if (!envId || !serviceDuration || !token) {
-        console.error(
-          chalk.red(
-            "Missing required arguments: <computeEnvId> <duration> <paymentToken> (or pass --from-json <file>)",
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Missing required arguments: <computeEnvId> <duration> <paymentToken> (or pass --from-json <file>)",
         );
         return;
       }
       if (!Number.isInteger(serviceDuration) || serviceDuration <= 0) {
-        console.error(
-          chalk.red("Duration must be a positive integer number of seconds."),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Duration must be a positive integer number of seconds.",
         );
         return;
       }
@@ -3317,14 +3596,16 @@ export async function createCLI() {
         options.timeout !== undefined &&
         (!Number.isInteger(options.timeout) || options.timeout <= 0)
       ) {
-        console.error(
-          chalk.red("--timeout must be a positive integer number of seconds."),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "--timeout must be a positive integer number of seconds.",
         );
         return;
       }
       if (templateId && image) {
-        console.error(
-          chalk.red("Provide either --template or --image, not both."),
+        out.fail(
+          "INVALID_ARGUMENT",
+          "Provide either --template or --image, not both.",
         );
         return;
       }
@@ -3346,7 +3627,7 @@ export async function createCLI() {
             ? parseSubsidyProviders(options.subsidyProviders)
             : file?.subsidyProviders;
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        out.fail("INVALID_ARGUMENT", (e as Error).message, e);
         return;
       }
 
@@ -3445,10 +3726,9 @@ export async function createCLI() {
         options.status !== undefined &&
         ServiceStatusNumber[options.status] === undefined
       ) {
-        console.error(
-          chalk.red(
-            `Unknown --status ${options.status}. Valid values: 10,11,12,13,14,15,20,30,40,50,70,75,99`,
-          ),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Unknown --status ${options.status}. Valid values: 10,11,12,13,14,15,20,30,40,50,70,75,99`,
         );
         return;
       }
@@ -3548,8 +3828,10 @@ export async function createCLI() {
       try {
         subsidyProviders = parseSubsidyProviders(options.subsidyProviders);
       } catch (e) {
-        console.error(
-          chalk.red(`Invalid --subsidyProviders: ${(e as Error).message}`),
+        out.fail(
+          "INVALID_ARGUMENT",
+          `Invalid --subsidyProviders: ${(e as Error).message}`,
+          e,
         );
         return;
       }
@@ -3635,7 +3917,7 @@ export async function createCLI() {
     )
     .action(async (serviceId, options) => {
       if (!serviceId) {
-        console.error(chalk.red("Missing required argument: <serviceId>"));
+        out.fail("INVALID_ARGUMENT", "Missing required argument: <serviceId>");
         return;
       }
       const params: ServiceRestartParams = {};
@@ -3697,7 +3979,7 @@ export async function createCLI() {
             options.metadata,
           );
       } catch (e) {
-        console.error(chalk.red((e as Error).message));
+        out.fail("INVALID_ARGUMENT", (e as Error).message, e);
         return;
       }
       const { signer, chainId } = await initializeSigner();
@@ -3747,11 +4029,139 @@ export async function createCLI() {
   // Generate new auth token
   program
     .command("generateAuthToken")
-    .description("Generate new auth token")
+    .description(
+      "Generate a new (node-scoped, self-expiring) auth token. v2 tokens require an expiry; the CLI defaults to 1h.",
+    )
+    .option(
+      "--ttl <seconds>",
+      "Token lifetime in seconds (default 3600; the default is capped to the node's policy)",
+    )
+    .option(
+      "--valid-until <epochMs>",
+      "Absolute expiry as epoch-milliseconds (overrides --ttl)",
+    )
+    .option(
+      "--audience <peerIds>",
+      "Comma-separated node peerIds the token is valid at, or 'any' for an unrestricted (reusable, network-wide) token. Omit for node-scoped.",
+    )
+    .option(
+      "--scope <commands>",
+      "Comma-separated protocol commands the token may perform (see listScopableCommands). Omit for any command.",
+    )
+    .option(
+      "--allow-unverified-issuer",
+      "Skip the OJ-03 node-identity check (insecure; only for nodes that predate it)",
+    )
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.generateAuthToken({
+        ttl: options.ttl,
+        validUntil: options.validUntil,
+        audience: options.audience,
+        scope: options.scope,
+        allowUnverifiedIssuer: options.allowUnverifiedIssuer,
+      });
+    });
+
+  // Show the current node's auth-token policy
+  program
+    .command("getNodeAuthTokenPolicy")
+    .alias("authTokenPolicy")
+    .description(
+      "Show the current node's auth-token policy (max lifetime, cross-node federation, revocation posture)",
+    )
     .action(async () => {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.generateAuthToken();
+      await commands.getNodeAuthTokenPolicy();
+    });
+
+  // List the commands that may appear in an auth-token --scope (node-free, static catalog)
+  program
+    .command("listScopableCommands")
+    .alias("scopableCommands")
+    .description(
+      "List the protocol commands that may appear in an auth-token --scope",
+    )
+    .action(() => {
+      const commands = listScopableCommands();
+      out.result({ commands }, () => {
+        const lines = [`Scopable commands (${commands.length}):`];
+        for (const c of commands) {
+          lines.push(
+            `  ${c.command.padEnd(28)} ${String(c.category).padEnd(10)} ${c.description}`,
+          );
+        }
+        return lines.join("\n");
+      });
+    });
+
+  // Decode an auth token locally (node-free; pure, no signer/RPC needed)
+  program
+    .command("decodeAuthToken")
+    .alias("decodeToken")
+    .description(
+      "Decode an auth token locally and print its claims (scope, audience, expiry)",
+    )
+    .argument("[token]", "Auth token (JWT) to decode")
+    .option("-t, --token <token>", "Auth token to decode")
+    .action((token, options) => {
+      const authToken = options.token || token;
+      if (!authToken) {
+        throw new Error(
+          "An auth token is required. Pass it positionally or with --token.",
+        );
+      }
+      // decodeJwt throws "Error decoding JWT" on a malformed token (or one with
+      // no string `address` claim); turn that into an actionable message.
+      let claims;
+      try {
+        claims = decodeJwt(authToken);
+      } catch {
+        throw new Error(
+          "Could not decode the token (not a valid JWT, or missing the address claim).",
+        );
+      }
+      // `validUntil` is signed epoch-ms on a v2 token. Guard against missing,
+      // malformed, or out-of-Date-range values so a bad token can't throw here.
+      const vu = claims.validUntil;
+      const validUntilParseable =
+        Number.isFinite(vu) && Math.abs(vu as number) <= 8.64e15;
+      const expired = validUntilParseable && (vu as number) < Date.now();
+      out.result(
+        {
+          claims,
+          // Signature is NOT checked locally — surface that to JSON consumers too.
+          signatureVerified: false,
+          validUntilISO: validUntilParseable
+            ? new Date(vu as number).toISOString()
+            : null,
+          expired: validUntilParseable ? expired : null,
+        },
+        () => {
+          const lines = [JSON.stringify(claims, null, 2)];
+          // Local decode only — the signature is NOT checked here. Anyone can craft
+          // a JWT with any payload, so the claims above are untrusted.
+          lines.push(
+            chalk.yellow(
+              "Decoded locally — signature NOT verified; treat these claims as untrusted.",
+            ),
+          );
+          if (validUntilParseable) {
+            lines.push(
+              `Valid until: ${new Date(vu as number).toISOString()}${
+                expired ? chalk.yellow(" (expired)") : ""
+              }`,
+            );
+          } else if (vu !== undefined) {
+            lines.push(
+              chalk.yellow(`Valid until: unparseable validUntil value (${vu}).`),
+            );
+          }
+          return lines.join("\n");
+        },
+      );
     });
 
   // Invalidate auth token
@@ -3793,18 +4203,16 @@ export async function createCLI() {
       const commands = new Commands(signer, chainId);
       const target = await routeExplicit(commands, options.chainId);
       if (target === null) return;
+      // depositToEscrow emits its own out.result (success) / out.fail (failure).
       const success = await commands.depositToEscrow(
         commands.signer,
         tokenAddress,
         amountToDeposit,
         target,
       );
-      if (!success) {
-        console.log(chalk.red("Deposit failed"));
-        return;
-      }
-
-      console.log(chalk.green("Deposit successful"));
+      // The envelope error is already set by out.fail above; this is the human-facing
+      // "failed" flavour line (stdout in human mode, stderr in JSON mode).
+      if (!success) out.info(chalk.red("Deposit failed"));
     });
 
   // Check escrow deposited balance
@@ -3910,6 +4318,8 @@ export async function createCLI() {
           );
         }
 
+        // authorizeEscrowPayee emits its own out.result (success, incl. the
+        // "Authorization successful" line) / out.fail (failure, with the specific reason).
         const success = await commands.authorizeEscrowPayee(
           tokenAddress,
           payeeAddress,
@@ -3918,13 +4328,9 @@ export async function createCLI() {
           maxLockCountsValue,
           options.expiry,
         );
-
-        if (!success) {
-          console.log(chalk.red("Authorization failed"));
-          return;
-        }
-
-        console.log(chalk.green("Authorization successful"));
+        // The envelope error is already set by out.fail above; this is the human-facing
+        // "failed" flavour line (stdout in human mode, stderr in JSON mode).
+        if (!success) out.info(chalk.red("Authorization failed"));
       },
     );
 
@@ -4104,7 +4510,7 @@ export async function createCLI() {
 
   program
     .command("downloadNodeLogs")
-    .description("Download logs from a node as an admin")
+    .description("Admin: download node logs to <output>/logs.json")
     .argument("[output]", "Output directory to save the logs")
     .argument(
       "[last]",
@@ -4127,22 +4533,233 @@ export async function createCLI() {
       "-m, --maxLogs [maxLogs]",
       "Maximum number of logs to retrieve (default: 100, max: 1000)",
     )
+    .option("--module <name>", "Filter by module name")
+    .option("--level <level>", "Filter by log level")
+    .option("--page <n>", "1-based page number")
+    .option(
+      "--all",
+      "Fetch every page (cannot be combined with --page). Capped at 100 pages even if the last page is full, so a very large export may be partial.",
+    )
     .action(async (output, last, from, to, maxLogs, options) => {
-      const outputDir = options.output || output;
-      if (!outputDir) {
-        throw new Error(
-          "An output directory is required. Pass it positionally or with --output.",
-        );
-      }
-      const { signer, chainId } = await initializeSigner();
-      const commands = new Commands(signer, chainId);
-      await commands.downloadNodeLogs([
-        outputDir,
-        options.last || last,
-        options.from || from,
-        options.to || to,
-        options.maxLogs || maxLogs,
-      ]);
+      const { signer } = await initializeSigner();
+      out.result(await admin.downloadNodeLogs(getCurrentNodeUrl(), signer, {
+        output: options.output || output,
+        last: options.last || last,
+        from: options.from || from,
+        to: options.to || to,
+        maxLogs: options.maxLogs || maxLogs,
+        module: options.module,
+        level: options.level,
+        page: options.page,
+        all: options.all,
+      }));
+    });
+
+  program
+    .command("getNodeLog")
+    .description("Admin: fetch a single node log entry by id")
+    .argument("[logId]", "Log id")
+    .option("-i, --id <logId>", "Log id")
+    .action(async (logId, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.getNodeLog(getCurrentNodeUrl(), signer, {
+        id: options.id || logId,
+      }));
+    });
+
+  program
+    .command("getNodeStatus")
+    .alias("nodeStatus")
+    .description("Show node status (maintenance, chains, admins)")
+    .option("-d, --detailed", "Include detailed status (drain, C2D clusters)")
+    .action(async (options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.getNodeStatus(getCurrentNodeUrl(), signer, {
+        detailed: options.detailed,
+      }));
+    });
+
+  program
+    .command("setMaintenance")
+    .alias("maintenance")
+    .description("Admin: turn node maintenance (drain) mode on or off")
+    .argument("[state]", 'Maintenance state ("on" or "off")')
+    .option("-e, --enabled <true|false>", "Maintenance state")
+    .action(async (state, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.setMaintenance(getCurrentNodeUrl(), signer, {
+        state: options.enabled || state,
+      }));
+    });
+
+  program
+    .command("getNodeConfig")
+    .alias("fetchConfig")
+    .description("Admin: fetch the node config (private key masked)")
+    .argument("[file]", "Write the config to this file instead of stdout")
+    .option("-f, --file <path>", "Write the config to this file")
+    .action(async (file, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.getNodeConfig(getCurrentNodeUrl(), signer, {
+        file: options.file || file,
+      }));
+    });
+
+  program
+    .command("setNodeConfig")
+    .alias("pushConfig")
+    .description("Admin: shallow-merge top-level keys into the node config")
+    .argument("[file]", "Config JSON file to merge")
+    .option("-f, --file <path>", "Config JSON file to merge")
+    .option(
+      "-s, --set <key=value>",
+      "Set one top-level key (repeatable); value is parsed as JSON then raw string",
+      (v: string, acc: string[]) => [...acc, v],
+      [],
+    )
+    .option(
+      "--allowKeys [boolean]",
+      "Allow sending the masked 'keys' object (true/false)",
+      toBoolean,
+    )
+    .option(
+      "--accept <boolean>",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (file, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.setNodeConfig(getCurrentNodeUrl(), signer, {
+        file: options.file || file,
+        set: options.set,
+        allowKeys: options.allowKeys,
+        accept: options.accept,
+      }));
+    });
+
+  program
+    .command("stopNode")
+    .description("Admin: stop the node process")
+    .option(
+      "--accept <boolean>",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.stopNode(getCurrentNodeUrl(), signer, {
+        accept: options.accept,
+      }));
+    });
+
+  program
+    .command("adminStopJob")
+    .description("Admin: stop any compute job regardless of owner")
+    .argument("[jobId]", "Job id as <clusterHash>-<jobId>")
+    .option("-j, --job <jobId>", "Job id as <clusterHash>-<jobId>")
+    .option(
+      "--accept <boolean>",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (jobId, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.adminStopJob(getCurrentNodeUrl(), signer, {
+        job: options.job || jobId,
+        accept: options.accept,
+      }));
+    });
+
+  program
+    .command("reindexTx")
+    .description("Admin: reindex a single transaction on the node")
+    .argument("[chainId]", "Chain id of the transaction")
+    .argument("[txId]", "Transaction hash (0x + 64 hex)")
+    .option("-c, --chainId <chainId>", "Chain id of the transaction")
+    .option("-t, --tx <txId>", "Transaction hash (0x + 64 hex)")
+    .action(async (chainId, txId, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.reindexTx(getCurrentNodeUrl(), signer, {
+        chainId: options.chainId || chainId,
+        tx: options.tx || txId,
+      }));
+    });
+
+  program
+    .command("reindexChain")
+    .description("Admin: reset and reindex a whole chain on the node")
+    .argument("[chainId]", "Chain id to reindex")
+    .argument("[block]", "Block to reindex from (omit = deployment block)")
+    .option("-c, --chainId <chainId>", "Chain id to reindex")
+    .option("-b, --block <block>", "Block to reindex from")
+    .option(
+      "--accept <boolean>",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (chainId, block, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.reindexChain(getCurrentNodeUrl(), signer, {
+        chainId: options.chainId || chainId,
+        // ?? not ||: preserve an explicitly-supplied empty block ("") so reindexChain can
+        // reject it, instead of silently collapsing it to a reset-from-deployment-block.
+        block: options.block ?? block,
+        accept: options.accept,
+      }));
+    });
+
+  program
+    .command("indexer")
+    .description("Admin: start or stop the node indexer thread")
+    .argument("[action]", "start or stop")
+    .argument("[chainId]", "Chain id (omit = all chains)")
+    .option("-a, --action <start|stop>", "start or stop")
+    .option("-c, --chainId <chainId>", "Chain id (omit = all chains)")
+    .option(
+      "--accept <boolean>",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (action, chainId, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.indexer(getCurrentNodeUrl(), signer, {
+        action: options.action || action,
+        // Nullish so an explicitly-supplied empty chainId is preserved and
+        // validated (rejected) rather than silently meaning "all chains"; an
+        // omitted option still falls back to the positional (undefined = all).
+        chainId: options.chainId ?? chainId,
+        accept: options.accept,
+      }));
+    });
+
+  program
+    .command("collectFees")
+    .description("Admin: transfer collected fees from the node wallet")
+    .argument("[chainId]", "Chain id")
+    .argument("[token]", "Token address (zero address = native)")
+    .argument("[destination]", "Destination address")
+    .argument("[amount]", "Amount in human units (omit = sweep whole balance)")
+    .option("-c, --chainId <chainId>", "Chain id")
+    .option("-t, --token <address>", "Token address (zero address = native)")
+    .option("--to <address>", "Destination address")
+    .option("-a, --amount <amount>", "Amount in human units")
+    .option(
+      "--accept <boolean>",
+      "Skip the confirmation prompt (true/false)",
+      toBoolean,
+    )
+    .action(async (chainId, token, destination, amount, options) => {
+      const { signer } = await initializeSigner();
+      out.result(await admin.collectFees(getCurrentNodeUrl(), signer, {
+        chainId: options.chainId || chainId,
+        token: options.token || token,
+        to: options.to || destination,
+        // Nullish (not ||) so an explicitly-supplied empty amount is preserved
+        // and rejected by the validator, instead of silently sweeping the whole
+        // balance; an omitted option still falls back to the positional.
+        amount: options.amount ?? amount,
+        accept: options.accept,
+      }));
     });
 
   program
@@ -4282,11 +4899,33 @@ export async function createCLI() {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
       const flags = options as SearchFlags;
+      // The interactive wizard prompts via enquirer, which writes to stdout — that would
+      // corrupt the single-document JSON envelope. In JSON mode require explicit flags.
+      if (!hasSearchFlags(flags) && out.isJson()) {
+        out.fail(
+          "INVALID_ARGUMENT",
+          "searchComputeResources needs at least one resource flag in JSON mode (the interactive wizard writes to stdout): pass one or more of --cpu / --ram / --disk / --gpu / --resource. Optional filters: --chain / --token / --max-price / --duration / --order-by.",
+        );
+        return;
+      }
       const params = hasSearchFlags(flags)
         ? buildParamsFromFlags(flags, chainId)
         : await runResourceWizard(chainId);
       await commands.searchComputeResources(params);
     });
+
+  // Register --output-format on every subcommand (not on the root), so it shows in each
+  // command's --help and may appear after the command name. commander camel-cases it to
+  // `outputFormat`; read it as `actionCommand.opts().outputFormat` (see the preAction hook).
+  for (const cmd of program.commands) {
+    cmd.addOption(
+      new Option("--output-format <format>", "How this command prints its result")
+        .choices(["human", "json"])
+        .default(
+          process.env.OCEAN_CLI_OUTPUT_FORMAT === "json" ? "json" : "human",
+        ),
+    );
+  }
 
   // Every registered command must belong to exactly one help group (see HELP_GROUPS).
   assertHelpGroupsCoverAll(program);

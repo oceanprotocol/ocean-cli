@@ -159,15 +159,24 @@ describe("Ocean CLI Persistent Storage", function () {
     const missingName = "does-not-exist.txt";
     const downloadedPath = path.join(downloadDir, missingName);
     try {
-      // The download fails before any bytes are written; the CLI logs to
-      // stderr and exits 0, so stdout must not claim success. Depending on
-      // where ocean.js throws (before returning the stream, or on first chunk)
-      // either no file appears or an empty one does — accept both, but never a
-      // file with content.
-      const output = await runCommand(
-        `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
-      );
-      expect(output).to.not.match(/downloaded/i);
+      // The download fails before any bytes are written; the CLI reports via out.fail
+      // (stderr) and exits non-zero (ok:false), so execPromise rejects. stdout must not
+      // claim success. Depending on where ocean.js throws (before returning the stream,
+      // or on first chunk) either no file appears or an empty one does — never content.
+      let failed = false;
+      let err: any;
+      try {
+        await execPromise(
+          `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
+          { cwd: projectRoot },
+        );
+      } catch (e) {
+        failed = true;
+        err = e;
+      }
+      expect(failed, "download of a missing file was expected to fail").to.be
+        .true;
+      expect(err.stdout || "").to.not.match(/downloaded/i);
       if (fs.existsSync(downloadedPath)) {
         expect(fs.statSync(downloadedPath).size).to.equal(0);
       }
@@ -187,14 +196,24 @@ describe("Ocean CLI Persistent Storage", function () {
     const stalePath = path.join(downloadDir, missingName);
     try {
       fs.writeFileSync(stalePath, "WRONG!"); // 6 bytes, unrelated to the bucket
-      // The CLI prints to stderr and exits 0, so capture stderr directly.
-      const { stdout, stderr } = await execPromise(
-        `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
-        { cwd: projectRoot },
-      );
-      expect(stdout).to.not.match(/downloaded/i);
+      // The CLI reports via out.fail (stderr) and exits non-zero, so execPromise rejects;
+      // capture its stdout/stderr from the rejection.
+      let failed = false;
+      let err: any;
+      try {
+        await execPromise(
+          `npm run cli downloadBucketFile ${bucketId} ${missingName} ${downloadDir}`,
+          { cwd: projectRoot },
+        );
+      } catch (e) {
+        failed = true;
+        err = e;
+      }
+      expect(failed, "download of a missing file was expected to fail").to.be
+        .true;
+      expect(err.stdout || "").to.not.match(/downloaded/i);
       // The core fix: a stale, unrelated file is never advertised as resumable.
-      expect(stderr).to.not.match(/Resume with offset/i);
+      expect(err.stderr || "").to.not.match(/Resume with offset/i);
       // Integrity: the file never received remote bytes. Depending on where the
       // lib throws it is either untouched ("WRONG!") or truncated to empty if
       // offset-0 opened the stream first — never appended/corrupted.
@@ -219,12 +238,21 @@ describe("Ocean CLI Persistent Storage", function () {
     const outPath = path.join(downloadDir, fileName);
     fs.mkdirSync(outPath, { recursive: true }); // occupy the output path
     try {
-      const { stdout, stderr } = await execPromise(
-        `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
-        { cwd: projectRoot },
-      );
-      expect(stdout).to.not.match(/downloaded/i);
-      expect(stderr).to.not.match(/Resume with offset/i);
+      let failed = false;
+      let err: any;
+      try {
+        await execPromise(
+          `npm run cli downloadBucketFile ${bucketId} ${fileName} ${downloadDir}`,
+          { cwd: projectRoot },
+        );
+      } catch (e) {
+        failed = true;
+        err = e;
+      }
+      expect(failed, "download into an unwritable path was expected to fail").to
+        .be.true;
+      expect(err.stdout || "").to.not.match(/downloaded/i);
+      expect(err.stderr || "").to.not.match(/Resume with offset/i);
       // The pre-existing entry is untouched (still a directory).
       expect(fs.statSync(outPath).isDirectory()).to.equal(true);
     } finally {
@@ -274,11 +302,24 @@ describe("Ocean CLI Persistent Storage", function () {
     });
 
     it("Bob (not the owner) should not see Alice's files in the no-ACL bucket", async function () {
-      const bobOutput = await runCommandAs(
-        BOB_KEY,
-        `npm run cli listFilesInBucket ${ownerOnlyBucketId}`,
+      // Bob is not allowed to access Alice's bucket: the node denies it, so the CLI
+      // out.fails (stderr) and exits non-zero — a stronger guarantee than an empty list.
+      let failed = false;
+      let err: any;
+      try {
+        await runCommandAs(
+          BOB_KEY,
+          `npm run cli listFilesInBucket ${ownerOnlyBucketId}`,
+        );
+      } catch (e) {
+        failed = true;
+        err = e;
+      }
+      expect(failed, "Bob should be denied access to Alice's bucket").to.be.true;
+      expect(err.stdout || "").to.not.include(fileName);
+      expect(err.stderr || err.message || "").to.match(
+        /not allowed to access this bucket|Error listing files/i,
       );
-      expect(bobOutput).to.not.include(fileName);
     });
   });
 });

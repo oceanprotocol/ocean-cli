@@ -9,6 +9,7 @@ import {
   templateSummaryLines,
   templateDetailLines,
   templatePlanLines,
+  templatePlanData,
   parseSetPairs,
   mergeUserData,
   parseJsonObjectArg,
@@ -674,6 +675,16 @@ describe("listing helpers", () => {
     const text = templatePlanLines(r).join("\n");
     expect(text).to.contain("Variables:    PASS, TP");
     expect(text).to.not.contain("secret");
+  });
+
+  it("34b: plan DATA (JSON envelope) carries variable keys only, never values", () => {
+    const r = resolveTemplateStart({ ...base, userData: { PASS: "secret" } });
+    const data = templatePlanData(r);
+    // Keys are exposed...
+    expect(data.variableKeys).to.have.members(["PASS", "TP"]);
+    // ...but the object has no `userData`, and no value leaks when serialized.
+    expect(data).to.not.have.property("userData");
+    expect(JSON.stringify(data)).to.not.contain("secret");
   });
 });
 

@@ -85,6 +85,22 @@ describe("Ocean CLI Setup", function () {
         expect(stdout).to.contain("Check if user(s) are on an access list");
         expect(stdout).to.contain("removeFromAccessList");
         expect(stdout).to.contain("Remove user(s) from an access list");
+        // Admin commands. Assert the description text too — the bare command
+        // names appear as substrings elsewhere (e.g. "indexer" inside other
+        // lines), so name-only checks could pass even if a command were missing.
+        expect(stdout).to.contain("getNodeStatus (nodeStatus)");
+        expect(stdout).to.contain("setMaintenance (maintenance)");
+        expect(stdout).to.contain("Admin: turn node maintenance");
+        expect(stdout).to.contain("getNodeConfig (fetchConfig)");
+        expect(stdout).to.contain("setNodeConfig (pushConfig)");
+        expect(stdout).to.contain("Admin: download node logs");
+        expect(stdout).to.contain("Admin: fetch a single node log entry by id");
+        expect(stdout).to.contain("Admin: reindex a single transaction");
+        expect(stdout).to.contain("Admin: reset and reindex a whole chain");
+        expect(stdout).to.contain("Admin: start or stop the node indexer thread");
+        expect(stdout).to.contain("Admin: stop any compute job regardless of owner");
+        expect(stdout).to.contain("Admin: transfer collected fees");
+        expect(stdout).to.contain("Admin: stop the node process");
 
         done();
       } catch (assertionError) {
@@ -180,6 +196,251 @@ describe("Ocean CLI Setup", function () {
           done(assertionError);
         } finally {
           process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  // An invalid RPC value may embed a credential in its path/query/userinfo. The startup
+  // parse error must not echo those secrets, in human OR JSON output.
+  const CREDENTIALED_BAD_RPC =
+    "https://user:pw@rpc.example:notaport/pathsecret?token=querysecret";
+
+  it("does not leak RPC credentials in a human startup parse error", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = CREDENTIALED_BAD_RPC;
+
+    exec(
+      "npm run cli getDDO did:op:123",
+      { cwd: projectRoot },
+      (error, stdout, stderr) => {
+        try {
+          const out = `${stdout}${stderr}`;
+          expect(out).to.match(/not a valid/i);
+          expect(out).to.not.contain("pathsecret");
+          expect(out).to.not.contain("querysecret");
+          expect(out).to.not.contain("user:pw");
+          // The host is not a credential and is kept (matching redactRpcUrl's policy).
+          expect(out).to.contain("rpc.example");
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  it("does not leak RPC credentials in a JSON startup parse error envelope", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = CREDENTIALED_BAD_RPC;
+
+    exec(
+      "npm run cli -- getDDO did:op:123 --output-format json",
+      { cwd: projectRoot },
+      (error, stdout) => {
+        try {
+          expect(stdout).to.not.contain("pathsecret");
+          expect(stdout).to.not.contain("querysecret");
+          expect(stdout).to.not.contain("user:pw");
+          const line = stdout
+            .split("\n")
+            .map((s) => s.trim())
+            .filter((l) => l.startsWith("{"))
+            .pop();
+          expect(line, "expected a JSON envelope on stdout").to.be.a("string");
+          const env = JSON.parse(line as string);
+          expect(env.ok).to.equal(false);
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  // A URL-shaped invalid RPC map KEY must not leak its path/query secrets either, in
+  // human OR JSON startup output (the host is kept; it is not a credential).
+  const CREDENTIALED_BAD_RPC_KEY = JSON.stringify({
+    "https://rpc.example/pathsecret?token=querysecret": "http://localhost:8545",
+  });
+
+  it("does not leak RPC map-key credentials in a human startup parse error", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = CREDENTIALED_BAD_RPC_KEY;
+
+    exec(
+      "npm run cli getDDO did:op:123",
+      { cwd: projectRoot },
+      (error, stdout, stderr) => {
+        try {
+          const out = `${stdout}${stderr}`;
+          expect(out).to.match(/positive integers/i);
+          expect(out).to.not.contain("pathsecret");
+          expect(out).to.not.contain("querysecret");
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  it("does not leak RPC map-key credentials in a JSON startup parse error envelope", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = CREDENTIALED_BAD_RPC_KEY;
+
+    exec(
+      "npm run cli -- getDDO did:op:123 --output-format json",
+      { cwd: projectRoot },
+      (error, stdout) => {
+        try {
+          expect(stdout).to.not.contain("pathsecret");
+          expect(stdout).to.not.contain("querysecret");
+          const line = stdout
+            .split("\n")
+            .map((s) => s.trim())
+            .filter((l) => l.startsWith("{"))
+            .pop();
+          expect(line, "expected a JSON envelope on stdout").to.be.a("string");
+          const env = JSON.parse(line as string);
+          expect(env.ok).to.equal(false);
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  // A SHORT, scheme-less invalid map key (e.g. "rpc/x?k=abc") has no scheme for the
+  // fallback to match, so it must be fully redacted — in human AND JSON output.
+  const SHORT_BAD_RPC_KEY = JSON.stringify({ "rpc/x?k=abc": "http://localhost:8545" });
+
+  it("does not leak a short non-URL RPC map key in a human startup parse error", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = SHORT_BAD_RPC_KEY;
+
+    exec(
+      "npm run cli getDDO did:op:123",
+      { cwd: projectRoot },
+      (error, stdout, stderr) => {
+        try {
+          const out = `${stdout}${stderr}`;
+          expect(out).to.match(/positive integers/i);
+          expect(out).to.not.contain("k=abc");
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  it("does not leak a short non-URL RPC map key in a JSON startup parse error envelope", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = SHORT_BAD_RPC_KEY;
+
+    exec(
+      "npm run cli -- getDDO did:op:123 --output-format json",
+      { cwd: projectRoot },
+      (error, stdout) => {
+        try {
+          expect(stdout).to.not.contain("k=abc");
+          const line = stdout
+            .split("\n")
+            .map((s) => s.trim())
+            .filter((l) => l.startsWith("{"))
+            .pop();
+          expect(line, "expected a JSON envelope on stdout").to.be.a("string");
+          const env = JSON.parse(line as string);
+          expect(env.ok).to.equal(false);
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  // Conflicting --output-format values are rejected (not silently resolved by order).
+  it("rejects conflicting --output-format in human mode", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = "http://127.0.0.1:8545";
+
+    // Last value 'human' -> the rejection is reported in human mode (stderr).
+    exec(
+      "npm run cli -- listChains --output-format json --output-format human",
+      { cwd: projectRoot },
+      (error, stdout, stderr) => {
+        try {
+          expect(`${stdout}${stderr}`).to.match(/Conflicting --output-format/i);
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        }
+      },
+    );
+  });
+
+  it("rejects conflicting --output-format in JSON mode", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = "http://127.0.0.1:8545";
+
+    // Last value 'json' -> the rejection is a single JSON envelope (ok:false) on stdout.
+    exec(
+      "npm run cli -- listChains --output-format human --output-format json",
+      { cwd: projectRoot },
+      (error, stdout) => {
+        try {
+          const line = stdout
+            .split("\n")
+            .map((s) => s.trim())
+            .filter((l) => l.startsWith("{"))
+            .pop();
+          expect(line, "expected a JSON envelope on stdout").to.be.a("string");
+          const env = JSON.parse(line as string);
+          expect(env.ok).to.equal(false);
+          expect(env.error.code).to.equal("INVALID_ARGUMENT");
+          expect(env.error.message).to.match(/Conflicting --output-format/i);
+          done();
+        } catch (assertionError) {
+          done(assertionError);
         }
       },
     );

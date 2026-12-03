@@ -92,11 +92,22 @@ describe("Ocean CLI Escrow", function () {
   it("should fail to deposit with invalid amount", async function () {
     const invalidAmount = "1000000000000000";
 
-    const output = await runCommand(
-      `npm run cli depositEscrow ${tokenAddress} ${invalidAmount}`,
+    // A failed deposit reports via out.fail (stderr) and exits non-zero (ok:false in
+    // JSON), so runCommand rejects. Assert the command failed with a deposit error.
+    let failed = false;
+    let err: any;
+    try {
+      await runCommand(
+        `npm run cli depositEscrow ${tokenAddress} ${invalidAmount}`,
+      );
+    } catch (e) {
+      failed = true;
+      err = e;
+    }
+    expect(failed, "deposit was expected to fail").to.be.true;
+    expect(err.stderr || err.message || "").to.match(
+      /depositing to escrow|Deposit failed|revert|insufficient/i,
     );
-
-    expect(output).to.include("Deposit failed");
   });
 
   it("should authorize a payee", async function () {
@@ -137,11 +148,22 @@ describe("Ocean CLI Escrow", function () {
     const invalidDuration = "0";
     const invalidCounts = "0";
 
-    const output = await runCommand(
-      `npm run cli authorizeEscrow ${tokenAddress} ${payee.address} ${invalidAmount} ${invalidDuration} ${invalidCounts}`,
+    // Invalid parameters now fail via out.fail (stderr) + non-zero exit, so runCommand
+    // rejects. Assert the validation error (maxLockSeconds/counts must be positive).
+    let failed = false;
+    let err: any;
+    try {
+      await runCommand(
+        `npm run cli authorizeEscrow ${tokenAddress} ${payee.address} ${invalidAmount} ${invalidDuration} ${invalidCounts}`,
+      );
+    } catch (e) {
+      failed = true;
+      err = e;
+    }
+    expect(failed, "authorize was expected to fail").to.be.true;
+    expect(err.stderr || err.message || "").to.match(
+      /must be a positive number|Authorization failed|invalid/i,
     );
-
-    expect(output).to.include("Authorization failed");
   });
 
   it("should get authorizations for a payee", async function () {
@@ -193,10 +215,21 @@ describe("Ocean CLI Escrow", function () {
   });
 
   it("should reject a non-numeric expiry", async function () {
-    const output = await runCommand(
-      `npm run cli -- authorizeEscrow ${tokenAddress} ${payee.address} 1 3600 10 --expiry not-a-timestamp`,
+    // A bad --expiry now fails via out.fail (stderr) + non-zero exit, so runCommand rejects.
+    let failed = false;
+    let err: any;
+    try {
+      await runCommand(
+        `npm run cli -- authorizeEscrow ${tokenAddress} ${payee.address} 1 3600 10 --expiry not-a-timestamp`,
+      );
+    } catch (e) {
+      failed = true;
+      err = e;
+    }
+    expect(failed, "authorize was expected to fail on a bad expiry").to.be.true;
+    expect(err.stderr || err.message || "").to.match(
+      /expiryTimestamp must be|not-a-timestamp|Authorization failed/i,
     );
-    expect(output).to.include("Authorization failed");
   });
 
   it("should report escrow capabilities via getEscrowInfo", async function () {

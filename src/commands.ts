@@ -5097,8 +5097,22 @@ export class Commands {
   }
 
   public async removeFromAccessList(args: string[]): Promise<void> {
+    const accessListAddress = args[0];
+    // Hoisted above the try so the outer catch can still emit whatever was confirmed
+    // before an error (e.g. a later user's lookup throwing after earlier burns succeeded).
+    const lines: string[] = [];
+    const summary: {
+      user: string;
+      removedTokenIds: number[];
+      failedTokenIds?: number[];
+      remainingBalance?: number;
+      skipped?: boolean;
+    }[] = [];
+    // Users who still hold ≥1 token after the loop (some burn failed) — they retain
+    // access, so this is a partial failure, not a success.
+    const incompleteUsers: string[] = [];
+    let resultEmitted = false;
     try {
-      const accessListAddress = args[0];
       const users = args[1].split(",").map((u) => u.trim());
 
       if (!accessListAddress || users.length === 0) {
@@ -5118,22 +5132,7 @@ export class Commands {
       out.info(
         chalk.cyan(`Removing ${users.length} user(s) from access list...`),
       );
-      const lines: string[] = [];
-      const summary: {
-        user: string;
-        removedTokenIds: number[];
-        failedTokenIds?: number[];
-        remainingBalance?: number;
-        error?: string;
-        skipped?: boolean;
-      }[] = [];
-      // Users who still hold ≥1 token after the loop (some burn failed, or a lookup
-      // errored) — they retain access, so this is a partial failure, not a success.
-      const incompleteUsers: string[] = [];
       for (const user of users) {
-       // Per-user try: a lookup error for one user must not abort the whole command and
-       // discard earlier users' already-confirmed burns — record it and continue.
-       try {
         const balance = await accessList.balance(user);
 
         if (Number(balance) === 0) {
@@ -5251,27 +5250,14 @@ export class Commands {
           ...(failedTokenIds.length ? { failedTokenIds } : {}),
           ...(remainingBalance !== undefined ? { remainingBalance } : {}),
         });
-       } catch (e: any) {
-        // Lookup/snapshot error for this user (before any burn). Record it as failed and
-        // keep the loop going so earlier users' confirmed burns stay in the summary; the
-        // command still ends ok:false via the incompleteUsers check below.
-        lines.push(
-          chalk.yellow(`⚠ Error processing user ${user}: ${e?.message ?? e}`),
-        );
-        incompleteUsers.push(user);
-        summary.push({
-          user,
-          removedTokenIds: [],
-          error: String(e?.message ?? e),
-        });
-       }
       }
-      // Emit the partial results first (confirmed + failed token IDs per user) so the
-      // JSON envelope carries them as data…
+      // Emit the results first (confirmed + failed token IDs per user) so the JSON
+      // envelope carries them as data…
       out.result(
         { accessList: accessListAddress, removed: summary },
         () => lines.join("\n"),
       );
+      resultEmitted = true;
       // …then flag incomplete revocation as a failure: a user who still holds a token
       // retains access, which ok:true would hide. (Already-absent users skipped above
       // never enter incompleteUsers, so they stay a successful skip.)
@@ -5282,8 +5268,15 @@ export class Commands {
         );
       }
     } catch (error) {
-      // out.fail records the error so one-shot mode exits non-zero via out.end();
-      // no rethrow needed (the REPL stays alive because the action resolves).
+      // Preserve whatever was already confirmed before the error: if a later user's
+      // lookup throws after earlier burns succeeded, those burns must still reach the
+      // response. Then record the failure (out.fail drives the non-zero one-shot exit).
+      if (!resultEmitted && summary.length) {
+        out.result(
+          { accessList: accessListAddress, removed: summary },
+          () => lines.join("\n"),
+        );
+      }
       out.fail(
         "TX_FAILED",
         `Error removing users from access list: ${errMsg(error)}`,

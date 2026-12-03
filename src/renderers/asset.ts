@@ -23,7 +23,7 @@ export function renderDDO(ddo: unknown): string {
 
   const version = d.version ? `DDO ${d.version}` : "DDO";
   const chain = d.chainId !== undefined ? `, chain ${d.chainId}` : "";
-  lines.push(`Asset ${d.id}                     (${version}${chain})`);
+  lines.push(`Asset ${clean(d.id)}                     (${version}${chain})`);
 
   pushKV(lines, "name", clean(meta.name));
   pushKV(lines, "type", clean(meta.type), "author", clean(meta.author));
@@ -81,7 +81,7 @@ export function renderDDO(ddo: unknown): string {
     lines.push("");
     lines.push(`  Stats: orders ${orders}`);
   }
-  lines.push(`  Full document: getDDO ${d.id} --output-format json`);
+  lines.push(`  Full document: getDDO ${clean(d.id)} --output-format json`);
   return lines.join("\n");
 }
 
@@ -101,7 +101,7 @@ function renderJob(job: ComputeJob): string {
   const lines: string[] = [];
   // clean(): statusLabel preserves the node-provided statusText, which is untrusted.
   const label = clean(statusLabel(job.status, job.statusText));
-  lines.push(`Job ${job.jobId}   [${label} (${job.status})]`);
+  lines.push(`Job ${clean(job.jobId)}   [${label} (${job.status})]`);
   lines.push(`  status:      ${label} (${job.status})`);
   lines.push(`  owner:       ${shortAddr(job.owner)}`);
   const created = job.dateCreated ? formatTimestamp(job.dateCreated) : "";
@@ -112,11 +112,11 @@ function renderJob(job: ComputeJob): string {
   if (job.expireTimestamp)
     lines.push(`  expires:     ${formatTimestamp(job.expireTimestamp)}`);
   if (job.agreementId) lines.push(`  agreement:   ${shortAddr(job.agreementId)}`);
-  const inputs = (job.inputDID || []).join(", ");
+  const inputs = (job.inputDID || []).map((x: string) => clean(x)).join(", ");
   if (inputs || job.algoDID)
     lines.push(
       `  inputs:      ${inputs || "—"}` +
-        (job.algoDID ? `       algorithm: ${job.algoDID}` : ""),
+        (job.algoDID ? `       algorithm: ${clean(job.algoDID)}` : ""),
     );
   if (job.terminationDetails) {
     const t = job.terminationDetails;
@@ -138,7 +138,7 @@ function renderJob(job: ComputeJob): string {
         )} ${clean(r.type)}`.trimEnd(),
       );
     });
-    lines.push(`  Download: downloadJobResults ${job.jobId} <#> [folder]`);
+    lines.push(`  Download: downloadJobResults ${clean(job.jobId)} <#> [folder]`);
   }
   return lines.join("\n");
 }

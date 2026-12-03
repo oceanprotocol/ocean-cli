@@ -139,8 +139,17 @@ function parseChainMapObject(
   for (const [key, value] of entries) {
     const chainId = Number(key);
     if (!Number.isInteger(chainId) || chainId <= 0) {
+      // Credential-safe echo: a valid chainId key is a short positive integer, so a
+      // URL-shaped or long key is already malformed and may embed a secret (an API key in
+      // a path/query, user:pass@ userinfo, or a bare token). Redact those; keep a short,
+      // non-URL key verbatim so the common typo stays debuggable.
+      const safeKey = /:\/\//.test(key)
+        ? redactRpcValueForDisplay(key)
+        : key.length <= 12
+          ? key
+          : "<redacted>";
       throw new Error(
-        `Invalid chainId key "${key}" in RPC map; keys must be positive integers. Provide ${RPC_EXAMPLE}`,
+        `Invalid chainId key "${safeKey}" in RPC map; keys must be positive integers. Provide ${RPC_EXAMPLE}`,
       );
     }
     let urls: unknown[];
@@ -779,7 +788,10 @@ export function redactRpcUrl(url: string): string {
  */
 export function redactRpcValueForDisplay(value: unknown): string {
   const s = String(value ?? "");
-  const m = s.match(/^([a-z][a-z0-9+.-]*:\/\/)(?:[^/@\s]*@)?([^/?#\s]*)/i);
+  // Greedy userinfo match consumes everything through the LAST "@" in the authority
+  // (handles "user:p@ss@host" where an un-encoded "@" appears inside the credentials),
+  // then captures the host with no "@", so no part of the credentials survives.
+  const m = s.match(/^([a-z][a-z0-9+.-]*:\/\/)(?:[^/?#\s]*@)?([^/?#@\s]*)/i);
   return m ? `${m[1]}${m[2]}` : "<redacted>";
 }
 
@@ -790,7 +802,9 @@ export function redactUrlsInText(text: string, urls: string[] = []): string {
   }
   // Backstop: mask userinfo in any URL-shaped substring the loop above didn't cover
   // (e.g. a malformed URL the registry rejected, so it never reached redactRpcUrl).
-  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***@");
+  // Greedy up to the LAST "@" before a path/whitespace boundary, so userinfo containing
+  // an un-encoded "@" ("user:p@ss@host") is masked whole, not just up to its first "@".
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s]+@/gi, "$1***@");
   return out;
 }
 

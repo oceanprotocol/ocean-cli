@@ -107,6 +107,13 @@ describe("rpcRegistry — redactRpcValueForDisplay", function () {
     );
     expect(redactRpcValueForDisplay(undefined)).to.equal("<redacted>");
   });
+
+  it("drops userinfo containing an un-encoded @ (removes through the last @)", function () {
+    const out = redactRpcValueForDisplay("https://user:p@ss@rpc.example:8545/x");
+    expect(out).to.equal("https://rpc.example:8545");
+    expect(out).to.not.contain("p@ss");
+    expect(out).to.not.contain("user");
+  });
 });
 
 describe("rpcRegistry — parseRpcEnv", function () {
@@ -152,6 +159,23 @@ describe("rpcRegistry — parseRpcEnv", function () {
     expect(msg).to.not.contain("pathsecret");
     expect(msg).to.not.contain("querysecret");
     expect(msg).to.not.contain("u:p@");
+  });
+
+  it("does not leak secrets of a URL-shaped invalid map KEY", function () {
+    const raw = JSON.stringify({
+      "https://rpc.example/pathsecret?token=querysecret": "http://localhost:8545",
+    });
+    let msg = "";
+    try {
+      parseRpcEnv(raw);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).to.match(/positive integers/i);
+    expect(msg).to.not.contain("pathsecret");
+    expect(msg).to.not.contain("querysecret");
+    // The host is not a credential and is kept (matching redactRpcUrl's policy).
+    expect(msg).to.contain("rpc.example");
   });
 
   it("throws the verbatim message when RPC is unset", function () {

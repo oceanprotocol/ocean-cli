@@ -24,7 +24,7 @@ export function renderNodeStatus(
   const name = s.friendlyName ? `   "${clean(s.friendlyName)}"` : "";
   lines.push(`Node ${clean(s.id)}${name}`);
   const code = s.codeHash ? `  (code ${short(s.codeHash)})` : "";
-  lines.push(`  address:     ${shortAddr(s.address)}           version: ${s.version}${code}`);
+  lines.push(`  address:     ${shortAddr(s.address)}           version: ${clean(s.version)}${code}`);
   lines.push(
     `  transports:  http ${yn(s.http)}   p2p ${yn(s.p2p)}` +
       (s.uptime !== undefined ? `        uptime: ${formatDuration(s.uptime)}` : ""),
@@ -40,7 +40,11 @@ export function renderNodeStatus(
   const al = s.allowedAdmins?.accessLists;
   const alStr =
     Array.isArray(al) && al.length ? `   access lists: ${al.length}` : "";
-  lines.push(`  admins:      ${admins.join(", ") || "none"}  (${admins.length})${alStr}`);
+  lines.push(
+    `  admins:      ${
+      admins.map((a: string) => clean(a)).join(", ") || "none"
+    }  (${admins.length})${alStr}`,
+  );
   lines.push(
     `  you (${shortAddr(opts.address)}): ${
       opts.standing === "direct"
@@ -81,7 +85,9 @@ export function renderNodeStatus(
     lines.push(
       `    memory:   ${formatBytes(p.freemem)} free / ${formatBytes(p.totalmem)} total`,
     );
-    lines.push(`    platform: ${p.platform} ${p.arch}   ·   node ${p.node}   ·   machine ${p.machine}`);
+    lines.push(
+      `    platform: ${clean(p.platform)} ${clean(p.arch)}   ·   node ${clean(p.node)}   ·   machine ${clean(p.machine)}`,
+    );
   }
 
   const cfg: string[] = [];
@@ -211,7 +217,7 @@ export function renderNodeLog(log: unknown): string {
   const l = (log || {}) as Record<string, any>;
   const lines: string[] = [];
   lines.push(
-    `Log ${short(l.id || l._id || "")}   [${l.level ?? "log"}]  ${l.timestamp ?? ""}`,
+    `Log ${short(l.id || l._id || "")}   [${clean(l.level ?? "log")}]  ${clean(l.timestamp ?? "")}`,
   );
   if (l.moduleName || l.module)
     lines.push(`  module:   ${clean(l.moduleName || l.module)}`);

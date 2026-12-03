@@ -1477,7 +1477,7 @@ export class Commands {
         out.fail(
           "TX_FAILED",
           "Error ordering dataset with DID: " +
-            assets[i] +
+            (assets[i].documentId || assets[i].fileObject?.type || "raw asset") +
             ".  Do you have enough tokens?",
         );
         return;

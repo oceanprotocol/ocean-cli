@@ -66,18 +66,22 @@ export function formatTimestamp(v: string | number): string {
       ms = n < 1e12 ? n * 1000 : n;
     } else {
       const d = new Date(trimmed);
-      return isNaN(d.getTime()) ? v : d.toISOString();
+      // clean() the un-parseable fallback: it echoes the raw node value to the terminal.
+      return isNaN(d.getTime()) ? clean(v) : d.toISOString();
     }
   }
   const d = new Date(ms);
-  return isNaN(d.getTime()) ? String(v) : d.toISOString();
+  return isNaN(d.getTime()) ? clean(String(v)) : d.toISOString();
 }
 
 /** 0x1234…abcd — only for table cells, never where the value is copy-pasted. */
 export function shortAddr(a: string | undefined | null): string {
   if (!a) return "";
-  if (a.length <= 13) return a;
-  return `${a.slice(0, 6)}…${a.slice(-4)}`;
+  // clean(): addresses/ids are node-supplied; strip terminal controls on every path
+  // (full value and the shortened form) so a crafted value can't inject ANSI sequences.
+  const s = clean(a);
+  if (s.length <= 13) return s;
+  return `${s.slice(0, 6)}…${s.slice(-4)}`;
 }
 
 /** padEnd columns, 2-space gap, no borders. Header row included. */

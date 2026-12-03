@@ -54,10 +54,11 @@ describe("Ocean CLI Admin commands (zz, needs Barge)", function () {
 
   it("getNodeStatus shows the admin line and maintenance", async function () {
     const out = await runCommandAs(ADMIN_KEY, "npm run cli -- getNodeStatus");
-    expect(out).to.contain("Maintenance:");
-    // The "You (<address>): admin" line is the point of the test — a plain
-    // "admin" substring check would pass on the "Admins:" label alone.
-    expect(out).to.match(/You \(0x[0-9a-fA-F]{40}\): admin/);
+    expect(out).to.match(/maintenance:/i);
+    // The "you (<address>): admin" line is the point of the test — a plain "admin"
+    // substring check would pass on the "Admins:" label alone. The renderer abbreviates
+    // the address (e.g. 0xe2DD…7260), so match that form, not the full 40 hex chars.
+    expect(out).to.match(/you \(0x[0-9a-fA-F]{2,}[^)]*\): admin/i);
   });
 
   it("getNodeStatus --detailed exits 0", async function () {
@@ -65,7 +66,8 @@ describe("Ocean CLI Admin commands (zz, needs Barge)", function () {
       ADMIN_KEY,
       "npm run cli -- getNodeStatus --detailed",
     );
-    expect(out).to.contain("Node:");
+    // The renderer prints "Node <peer id>" (no colon label).
+    expect(out).to.match(/Node \S/);
   });
 
   it("downloadNodeLogs writes a JSON array", async function () {

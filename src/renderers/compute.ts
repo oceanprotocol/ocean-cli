@@ -1,5 +1,5 @@
 import type { ComputeEnvironment, ComputeResource } from "@oceanprotocol/lib";
-import { formatDuration, shortAddr, clean } from "./format.js";
+import { formatDuration, shortAddr, clean, num } from "./format.js";
 import { summarizeServiceOnDemand } from "../helpers.js";
 
 /**
@@ -17,15 +17,16 @@ export function renderComputeEnvironments(
   symbols: Map<string, string> = new Map(),
 ): string {
   const blocks = envs.map((env) => renderEnv(env, symbols));
-  const header = `Compute environments on ${nodeUrl} (${envs.length})`;
+  const header = `Compute environments on ${clean(nodeUrl)} (${envs.length})`;
   return [header, "", blocks.join("\n\n")].join("\n");
 }
 
 function amount(_r: ComputeResource, v: number | undefined): string {
   if (v === undefined || v === null) return "-";
-  // Resource amounts (cpu cores, ram/disk GiB) are plain unit counts, not bytes —
-  // print them raw rather than humanizing to KiB/GiB/TiB.
-  return String(v);
+  // Resource amounts (cpu cores, ram/disk GiB) are plain unit counts, not bytes — print
+  // them raw rather than humanizing to KiB/GiB/TiB. num(): the value is node-supplied and
+  // may arrive non-numeric, so strip any terminal control characters.
+  return num(v);
 }
 
 function resourceLabel(r: ComputeResource): string {
@@ -67,15 +68,15 @@ function renderEnv(
   if (feats.length) lines.push(`  features:  ${feats.join(", ")}`);
 
   const jobsParts = [
-    `${env.runningJobs ?? 0} running`,
-    `${env.queuedJobs ?? 0} queued`,
-    env.maxJobs !== undefined ? `(max ${env.maxJobs})` : undefined,
+    `${num(env.runningJobs ?? 0)} running`,
+    `${num(env.queuedJobs ?? 0)} queued`,
+    env.maxJobs !== undefined ? `(max ${num(env.maxJobs)})` : undefined,
   ].filter(Boolean);
   let capacity = `  capacity:  ${jobsParts.join(", ")}`;
   if (env.free) {
     const freeParts = [
-      `${env.runningfreeJobs ?? 0} running`,
-      env.free.maxJobs !== undefined ? `(max ${env.free.maxJobs})` : undefined,
+      `${num(env.runningfreeJobs ?? 0)} running`,
+      env.free.maxJobs !== undefined ? `(max ${num(env.free.maxJobs)})` : undefined,
     ].filter(Boolean);
     capacity += `      free: ${freeParts.join(", ")}`;
   }
@@ -112,13 +113,14 @@ function renderEnv(
     const priceByResource = new Map<string, string[]>();
     for (const [chainId, feeList] of Object.entries(env.fees || {})) {
       for (const fee of feeList || []) {
-        const sym =
+        const sym = clean(
           symbols.get((fee.feeToken || "").toLowerCase()) ||
-          shortAddr(fee.feeToken);
-        const label = multiChain ? `${sym}@${chainId}` : sym;
+            shortAddr(fee.feeToken),
+        );
+        const label = multiChain ? `${sym}@${num(chainId)}` : sym;
         for (const p of fee.prices || []) {
           const arr = priceByResource.get(p.id) || [];
-          arr.push(`${label} ${p.price}`);
+          arr.push(`${label} ${num(p.price)}`);
           priceByResource.set(p.id, arr);
         }
       }
@@ -153,7 +155,9 @@ function renderEnv(
     );
     const feeChains = Object.keys(env.fees || {});
     if (feeChains.length) {
-      lines.push(`  Prices quoted on chain(s) ${feeChains.join(", ")}`);
+      lines.push(
+        `  Prices quoted on chain(s) ${feeChains.map((c) => num(c)).join(", ")}`,
+      );
     }
   }
 
@@ -163,7 +167,8 @@ function renderEnv(
   const sod = summarizeServiceOnDemand(
     env as unknown as Parameters<typeof summarizeServiceOnDemand>[0],
   );
-  if (sod) lines.push(sod);
+  // clean(): the summary embeds node-supplied fields (e.g. nodeHost) on a single line.
+  if (sod) lines.push(clean(sod));
 
   const access = env.access;
   if (access && (access.addresses?.length || access.accessLists)) {

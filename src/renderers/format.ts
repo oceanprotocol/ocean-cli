@@ -17,6 +17,16 @@ export function clean(s: unknown): string {
   return String(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
 }
 
+/**
+ * Sanitized display for a value the node schema types as a number (chainId, cpu/job
+ * counts, prices, …). These responses are not validated at runtime, so a malicious node
+ * can send a string carrying terminal control characters; `clean(String(v))` strips them
+ * so the value cannot inject ANSI sequences. Non-numeric text is kept minus its controls.
+ */
+export function num(v: unknown): string {
+  return clean(String(v));
+}
+
 /** 16772672536 -> "15.6 GiB". 1024-based, 1 decimal. Values < 1024 print raw bytes. */
 export function formatBytes(n: number): string {
   // clean() the fallback: a malformed node value typed as number may arrive non-numeric,

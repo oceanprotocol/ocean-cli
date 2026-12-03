@@ -5,6 +5,7 @@ import {
   formatTimestamp,
   shortAddr,
   clean,
+  num,
 } from "./format.js";
 
 type Standing = "direct" | "maybe" | "no";
@@ -30,7 +31,7 @@ export function renderNodeStatus(
       (s.uptime !== undefined ? `        uptime: ${formatDuration(s.uptime)}` : ""),
   );
   const chains = (s.provider || [])
-    .map((p: any) => `${p.chainId}${p.network ? ` (${clean(p.network)})` : ""}`)
+    .map((p: any) => `${num(p.chainId)}${p.network ? ` (${clean(p.network)})` : ""}`)
     .join(", ");
   if (chains) lines.push(`  provides:    ${chains}`);
 
@@ -70,7 +71,7 @@ export function renderNodeStatus(
       const ix = indexerByChain.get(String(p.chainId));
       const net = p.network ? ` (${clean(p.network)})` : "";
       lines.push(
-        `    ${pad(String(p.chainId) + net, 22)} ${
+        `    ${pad(num(p.chainId) + net, 22)} ${
           ix ? `block ${thousands(ix.block)}` : "not indexed"
         }`,
       );
@@ -81,7 +82,11 @@ export function renderNodeStatus(
     const p = s.platform;
     lines.push("");
     lines.push("  Host");
-    lines.push(`    cpus:     ${p.cpus}        load: ${(p.loadavg || []).map((n: number) => n.toFixed(2)).join(", ")}`);
+    lines.push(
+      `    cpus:     ${num(p.cpus)}        load: ${(p.loadavg || [])
+        .map((n: unknown) => Number(n).toFixed(2))
+        .join(", ")}`,
+    );
     lines.push(
       `    memory:   ${formatBytes(p.freemem)} free / ${formatBytes(p.totalmem)} total`,
     );
@@ -170,7 +175,7 @@ export function renderNodeStatus(
         }
         const res = parts.join(" · ");
         lines.push(
-          `      ${pad(clean(env.id), 14)} ${res}   — ${env.runningJobs ?? 0} running`,
+          `      ${pad(clean(env.id), 14)} ${res}   — ${num(env.runningJobs ?? 0)} running`,
         );
       }
     }
@@ -184,9 +189,9 @@ function maintenanceLine(s: any): string {
   if (!s.maintenance.enabled) return "off";
   const extra: string[] = [];
   if (s.maintenance.runningComputeJobs !== undefined)
-    extra.push(`${s.maintenance.runningComputeJobs} compute jobs`);
+    extra.push(`${num(s.maintenance.runningComputeJobs)} compute jobs`);
   if (s.maintenance.runningServices !== undefined)
-    extra.push(`${s.maintenance.runningServices} services`);
+    extra.push(`${num(s.maintenance.runningServices)} services`);
   const running = extra.length ? ` — ${extra.join(", ")} still running` : "";
   // Restore the expected drain-end time when the node reports one. clean(): formatTimestamp
   // returns the raw node value when it can't parse it, so strip any terminal controls.

@@ -18,6 +18,7 @@ import {
   resolveDefaultChain,
   redactRpcUrl,
   redactRpcValueForDisplay,
+  redactUrlsInText,
   __setChainProbeForTests,
   __resetRegistryForTests,
 } from "../src/rpcRegistry.js";
@@ -113,6 +114,30 @@ describe("rpcRegistry — redactRpcValueForDisplay", function () {
     expect(out).to.equal("https://rpc.example:8545");
     expect(out).to.not.contain("p@ss");
     expect(out).to.not.contain("user");
+  });
+});
+
+describe("rpcRegistry — redactUrlsInText (backstop)", function () {
+  it("masks userinfo up to the LAST @ for an embedded URL (no known urls)", function () {
+    // No known URLs passed, so only the backstop regex runs. A single @ and the
+    // multi-@ case must both be masked through the last @ in the authority.
+    const single = redactUrlsInText(
+      "boom: https://user:pw@rpc.example:8545/x failed",
+    );
+    expect(single).to.contain("https://***@rpc.example:8545/x");
+    expect(single).to.not.contain("user:pw");
+
+    const multi = redactUrlsInText(
+      "boom: https://user:p@ss@rpc.example:8545/x failed",
+    );
+    expect(multi).to.contain("https://***@rpc.example:8545/x");
+    expect(multi).to.not.contain("p@ss");
+    expect(multi).to.not.contain("user");
+  });
+
+  it("leaves a URL without userinfo unchanged", function () {
+    const text = "see https://rpc.example:8545/path here";
+    expect(redactUrlsInText(text)).to.equal(text);
   });
 });
 

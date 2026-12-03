@@ -74,12 +74,15 @@ export function renderDDO(ddo: unknown): string {
 
   const stats = indexed.stats;
   if (Array.isArray(stats) && stats.length) {
+    // Number(): s.orders is node-supplied; a string value would make `+` concatenate and
+    // carry the raw (possibly control-char-laden) text into `orders`. Coerce to a number
+    // (NaN -> 0) so the total is always numeric, and clean() the rendered form as a backstop.
     const orders = stats.reduce(
-      (n: number, s: any) => n + (s.orders || 0),
+      (n: number, s: any) => n + (Number(s.orders) || 0),
       0,
     );
     lines.push("");
-    lines.push(`  Stats: orders ${orders}`);
+    lines.push(`  Stats: orders ${clean(String(orders))}`);
   }
   lines.push(`  Full document: getDDO ${clean(d.id)} --output-format json`);
   return lines.join("\n");
@@ -123,7 +126,7 @@ function renderJob(job: ComputeJob): string {
     const term = t.OOMKilled
       ? "OOMKilled"
       : t.exitCode !== undefined
-        ? `exit code ${t.exitCode}`
+        ? `exit code ${clean(String(t.exitCode))}`
         : undefined;
     if (term) lines.push(`  termination: ${term}`);
   }

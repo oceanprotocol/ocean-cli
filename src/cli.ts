@@ -4904,7 +4904,7 @@ export async function createCLI() {
       if (!hasSearchFlags(flags) && out.isJson()) {
         out.fail(
           "INVALID_ARGUMENT",
-          "searchComputeResources needs explicit filter flags in JSON mode (the interactive wizard writes to stdout). Pass --chain / --token / --max-price / --duration / --order-by.",
+          "searchComputeResources needs at least one resource flag in JSON mode (the interactive wizard writes to stdout): pass one or more of --cpu / --ram / --disk / --gpu / --resource. Optional filters: --chain / --token / --max-price / --duration / --order-by.",
         );
         return;
       }

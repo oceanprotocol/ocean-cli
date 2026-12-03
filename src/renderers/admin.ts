@@ -181,9 +181,10 @@ function maintenanceLine(s: any): string {
   if (s.maintenance.runningServices !== undefined)
     extra.push(`${s.maintenance.runningServices} services`);
   const running = extra.length ? ` — ${extra.join(", ")} still running` : "";
-  // Restore the expected drain-end time when the node reports one.
+  // Restore the expected drain-end time when the node reports one. clean(): formatTimestamp
+  // returns the raw node value when it can't parse it, so strip any terminal controls.
   const end = s.maintenance.latestExpectedEndTime
-    ? `, expected drain end ${formatTimestamp(s.maintenance.latestExpectedEndTime)}`
+    ? `, expected drain end ${clean(formatTimestamp(s.maintenance.latestExpectedEndTime))}`
     : "";
   return `ENABLED (draining)${running}${end}`;
 }

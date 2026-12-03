@@ -178,6 +178,35 @@ describe("rpcRegistry — parseRpcEnv", function () {
     expect(msg).to.contain("rpc.example");
   });
 
+  it("does not leak a SHORT non-URL invalid map KEY (no scheme to redact)", function () {
+    // e.g. "rpc/x?k=abc" (<=12 chars, no scheme): the query value must not survive.
+    const raw = JSON.stringify({ "rpc/x?k=abc": "http://localhost:8545" });
+    let msg = "";
+    try {
+      parseRpcEnv(raw);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).to.match(/positive integers/i);
+    expect(msg).to.not.contain("abc");
+    expect(msg).to.not.contain("k=");
+    expect(msg).to.contain("<redacted>");
+  });
+
+  it("still echoes a purely numeric invalid key verbatim (safe, debuggable)", function () {
+    // "-1" and "1.5" carry no path/query/userinfo/control chars, so they stay visible.
+    for (const bad of ["-1", "1.5"]) {
+      let msg = "";
+      try {
+        parseRpcEnv(JSON.stringify({ [bad]: "http://localhost:8545" }));
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).to.match(/positive integers/i);
+      expect(msg).to.contain(bad);
+    }
+  });
+
   it("throws the verbatim message when RPC is unset", function () {
     expect(() => parseRpcEnv(undefined)).to.throw(
       "Have you forgot to set env RPC?",

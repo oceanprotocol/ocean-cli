@@ -21,8 +21,8 @@ export function renderDDO(ddo: unknown): string {
   const nft = indexed.nft || {};
   const lines: string[] = [];
 
-  const version = d.version ? `DDO ${d.version}` : "DDO";
-  const chain = d.chainId !== undefined ? `, chain ${d.chainId}` : "";
+  const version = d.version ? `DDO ${clean(d.version)}` : "DDO";
+  const chain = d.chainId !== undefined ? `, chain ${clean(d.chainId)}` : "";
   lines.push(`Asset ${clean(d.id)}                     (${version}${chain})`);
 
   pushKV(lines, "name", clean(meta.name));
@@ -101,8 +101,8 @@ function renderJob(job: ComputeJob): string {
   const lines: string[] = [];
   // clean(): statusLabel preserves the node-provided statusText, which is untrusted.
   const label = clean(statusLabel(job.status, job.statusText));
-  lines.push(`Job ${clean(job.jobId)}   [${label} (${job.status})]`);
-  lines.push(`  status:      ${label} (${job.status})`);
+  lines.push(`Job ${clean(job.jobId)}   [${label} (${clean(job.status)})]`);
+  lines.push(`  status:      ${label} (${clean(job.status)})`);
   lines.push(`  owner:       ${shortAddr(job.owner)}`);
   const created = job.dateCreated ? formatTimestamp(job.dateCreated) : "";
   const finished = job.dateFinished ? formatTimestamp(job.dateFinished) : "";

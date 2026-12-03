@@ -19,7 +19,9 @@ export function clean(s: unknown): string {
 
 /** 16772672536 -> "15.6 GiB". 1024-based, 1 decimal. Values < 1024 print raw bytes. */
 export function formatBytes(n: number): string {
-  if (!Number.isFinite(n)) return String(n);
+  // clean() the fallback: a malformed node value typed as number may arrive non-numeric,
+  // and echoing it raw to the terminal would reintroduce the ANSI-injection vector.
+  if (!Number.isFinite(n)) return clean(String(n));
   if (n < 1024) return `${n} B`;
   const units = ["KiB", "MiB", "GiB", "TiB", "PiB"];
   let value = n / 1024;
@@ -33,7 +35,7 @@ export function formatBytes(n: number): string {
 
 /** 3600 -> "1h", 90 -> "1m 30s", 0 -> "0s", 90061 -> "1d 1h 1m 1s". */
 export function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds)) return String(seconds);
+  if (!Number.isFinite(seconds)) return clean(String(seconds));
   const s = Math.max(0, Math.floor(seconds));
   if (s === 0) return "0s";
   const d = Math.floor(s / 86400);

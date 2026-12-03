@@ -332,6 +332,66 @@ describe("Ocean CLI Setup", function () {
     );
   });
 
+  // A SHORT, scheme-less invalid map key (e.g. "rpc/x?k=abc") has no scheme for the
+  // fallback to match, so it must be fully redacted — in human AND JSON output.
+  const SHORT_BAD_RPC_KEY = JSON.stringify({ "rpc/x?k=abc": "http://localhost:8545" });
+
+  it("does not leak a short non-URL RPC map key in a human startup parse error", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = SHORT_BAD_RPC_KEY;
+
+    exec(
+      "npm run cli getDDO did:op:123",
+      { cwd: projectRoot },
+      (error, stdout, stderr) => {
+        try {
+          const out = `${stdout}${stderr}`;
+          expect(out).to.match(/positive integers/i);
+          expect(out).to.not.contain("k=abc");
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
+  it("does not leak a short non-URL RPC map key in a JSON startup parse error envelope", function (done) {
+    const projectRoot = path.resolve(__dirname, "..");
+    process.env.PRIVATE_KEY =
+      "0x1d751ded5a32226054cd2e71261039b65afb9ee1c746d055dd699b1150a5befc";
+    delete process.env.MNEMONIC;
+    process.env.RPC = SHORT_BAD_RPC_KEY;
+
+    exec(
+      "npm run cli -- getDDO did:op:123 --output-format json",
+      { cwd: projectRoot },
+      (error, stdout) => {
+        try {
+          expect(stdout).to.not.contain("k=abc");
+          const line = stdout
+            .split("\n")
+            .map((s) => s.trim())
+            .filter((l) => l.startsWith("{"))
+            .pop();
+          expect(line, "expected a JSON envelope on stdout").to.be.a("string");
+          const env = JSON.parse(line as string);
+          expect(env.ok).to.equal(false);
+          done();
+        } catch (assertionError) {
+          done(assertionError);
+        } finally {
+          process.env.RPC = "http://127.0.0.1:8545";
+        }
+      },
+    );
+  });
+
   // Conflicting --output-format values are rejected (not silently resolved by order).
   it("rejects conflicting --output-format in human mode", function (done) {
     const projectRoot = path.resolve(__dirname, "..");

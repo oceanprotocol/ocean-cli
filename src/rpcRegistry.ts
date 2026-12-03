@@ -139,14 +139,15 @@ function parseChainMapObject(
   for (const [key, value] of entries) {
     const chainId = Number(key);
     if (!Number.isInteger(chainId) || chainId <= 0) {
-      // Credential-safe echo: a valid chainId key is a short positive integer, so a
-      // URL-shaped or long key is already malformed and may embed a secret (an API key in
-      // a path/query, user:pass@ userinfo, or a bare token). Redact those; keep a short,
-      // non-URL key verbatim so the common typo stays debuggable.
-      const safeKey = /:\/\//.test(key)
-        ? redactRpcValueForDisplay(key)
-        : key.length <= 12
-          ? key
+      // Credential-safe echo: a valid chainId key is a positive integer, so any invalid
+      // key may embed a secret (an API key in a path/query, user:pass@ userinfo, or a bare
+      // token) or terminal control chars. Only a purely numeric key is safe to echo
+      // verbatim (it cannot carry any of those); a URL-shaped key is reduced to
+      // scheme://host; anything else is fully redacted.
+      const safeKey = /^[-+]?[0-9.]+$/.test(key)
+        ? key
+        : /:\/\//.test(key)
+          ? redactRpcValueForDisplay(key)
           : "<redacted>";
       throw new Error(
         `Invalid chainId key "${safeKey}" in RPC map; keys must be positive integers. Provide ${RPC_EXAMPLE}`,

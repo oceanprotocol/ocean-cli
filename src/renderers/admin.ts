@@ -95,18 +95,19 @@ export function renderNodeStatus(
     cfg.push(
       `    storage:    ${Object.keys(s.supportedStorage)
         .filter((k) => s.supportedStorage[k])
+        .map((k) => clean(k))
         .join(", ")}`,
     );
   if (s.escrowAddress)
     cfg.push(
       `    escrow:     ${Object.entries(s.escrowAddress)
-        .map(([c, a]) => `${c} ${shortAddr(a as string)}`)
+        .map(([c, a]) => `${clean(c)} ${shortAddr(a as string)}`)
         .join("   ·   ")}`,
     );
   if (s.subsidyProviders)
     cfg.push(
       `    subsidy:    ${Object.entries(s.subsidyProviders)
-        .map(([c, arr]) => `${c} ${(arr as string[]).length} provider(s)`)
+        .map(([c, arr]) => `${clean(c)} ${(arr as string[]).length} provider(s)`)
         .join("   ·   ")}` +
         (s.subsidyProviderFilter !== undefined
           ? `        filter: ${s.subsidyProviderFilter ? "on" : "off"}`
@@ -117,7 +118,7 @@ export function renderNodeStatus(
   if (s.authTokenPolicy) {
     const a = s.authTokenPolicy;
     cfg.push(
-      `    auth tokens: max lifetime ${formatDuration(a.maxTokenLifetime)}   ·   cross-node ${a.crossNode}   ·   revocation ${a.revocationFallback}`,
+      `    auth tokens: max lifetime ${formatDuration(a.maxTokenLifetime)}   ·   cross-node ${clean(String(a.crossNode))}   ·   revocation ${clean(String(a.revocationFallback))}`,
     );
   }
   if (s.persistentStorage)
@@ -161,11 +162,11 @@ export function renderNodeStatus(
           parts.push(`gpu ${count}${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
         }
         for (const r of all) {
-          const t = (r.type || r.id || "").toLowerCase();
+          const t = clean((r.type || r.id || "").toLowerCase());
           if (t === "gpu") continue;
           // cpu/ram/disk amounts are plain unit counts (cores, GiB), not bytes —
-          // print them raw.
-          parts.push(`${t} ${r.total ?? r.max}`);
+          // print them raw (clean(): the amount is node-supplied and echoed to the terminal).
+          parts.push(`${t} ${clean(String(r.total ?? r.max))}`);
         }
         const res = parts.join(" · ");
         lines.push(
@@ -238,7 +239,8 @@ function yn(b: boolean | undefined): string {
 
 function thousands(v: unknown): string {
   const n = Number(v);
-  return Number.isFinite(n) ? n.toLocaleString("en-US") : String(v);
+  // clean() the fallback: v is node-supplied and echoed raw when not numeric.
+  return Number.isFinite(n) ? n.toLocaleString("en-US") : clean(String(v));
 }
 
 function pad(s: string, n: number): string {

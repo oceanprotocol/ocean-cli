@@ -119,6 +119,27 @@ export function detectOutputFormat(tokens: string[]): OutputFormat {
   return process.env.OCEAN_CLI_OUTPUT_FORMAT === "json" ? "json" : "human";
 }
 
+/**
+ * True when `--output-format` is supplied more than once with DIFFERENT valid values before
+ * a bare `--` (e.g. `--output-format human --output-format json`). Repeating the SAME value
+ * is not a conflict. Callers reject an ambiguous invocation rather than silently picking one,
+ * so the chosen format is never left to argument order.
+ */
+export function outputFormatConflict(tokens: string[]): boolean {
+  const seen = new Set<OutputFormat>();
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === "--") break;
+    let v: string | undefined;
+    if (t === "--output-format") v = tokens[i + 1];
+    else if (t.startsWith("--output-format="))
+      v = t.slice("--output-format=".length);
+    else continue;
+    if (v === "json" || v === "human") seen.add(v);
+  }
+  return seen.size > 1;
+}
+
 /** True when stdout is a TTY and NO_COLOR is unset; use for util.inspect's color arg. */
 export function useColor(): boolean {
   return process.stdout.isTTY === true && !process.env.NO_COLOR;

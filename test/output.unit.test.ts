@@ -1,5 +1,11 @@
 import { expect } from "chai";
-import { out, toJson, detectOutputFormat, errMsg } from "../src/output.js";
+import {
+  out,
+  toJson,
+  detectOutputFormat,
+  outputFormatConflict,
+  errMsg,
+} from "../src/output.js";
 
 /** Capture stdout writes produced while `fn` runs. */
 async function captureStdout(fn: () => void | Promise<void>): Promise<string> {
@@ -133,6 +139,50 @@ describe("output.detectOutputFormat", () => {
     expect(
       detectOutputFormat(["x", "--output-format=human", "--output-format=json"]),
     ).to.equal("json");
+  });
+});
+
+describe("output.outputFormatConflict", () => {
+  it("flags different repeated values as a conflict", () => {
+    expect(
+      outputFormatConflict([
+        "x",
+        "--output-format",
+        "human",
+        "--output-format",
+        "json",
+      ]),
+    ).to.equal(true);
+    expect(
+      outputFormatConflict(["x", "--output-format=json", "--output-format=human"]),
+    ).to.equal(true);
+  });
+  it("does not flag a single value or repeated SAME value", () => {
+    expect(outputFormatConflict(["x", "--output-format", "json"])).to.equal(
+      false,
+    );
+    expect(
+      outputFormatConflict([
+        "x",
+        "--output-format",
+        "json",
+        "--output-format",
+        "json",
+      ]),
+    ).to.equal(false);
+    expect(outputFormatConflict(["x"])).to.equal(false);
+  });
+  it("ignores occurrences after a bare --", () => {
+    expect(
+      outputFormatConflict([
+        "x",
+        "--output-format",
+        "json",
+        "--",
+        "--output-format",
+        "human",
+      ]),
+    ).to.equal(false);
   });
 });
 

@@ -11,8 +11,13 @@ import {
   out,
   errMsg,
   detectOutputFormat,
+  outputFormatConflict,
   type ErrorCode,
 } from "./output.js";
+
+/** Shared message for a rejected ambiguous --output-format invocation. */
+const OUTPUT_FORMAT_CONFLICT_MSG =
+  "Conflicting --output-format values: specify it at most once (got both 'human' and 'json').";
 
 let program: Command;
 const supportedCommands: string[] = [];
@@ -114,6 +119,14 @@ async function runTokens(tokens: string[]): Promise<void> {
   // out.begin() again for commands that reach an action (idempotent); this also
   // covers the paths that never reach it (unknown command, parse error).
   out.begin(detectOutputFormat(tokens), commandName);
+
+  // Reject an ambiguous --output-format (both 'human' and 'json') rather than letting
+  // argument order decide. Done before commander parses so no command output is produced.
+  if (outputFormatConflict(tokens)) {
+    out.fail("INVALID_ARGUMENT", OUTPUT_FORMAT_CONFLICT_MSG);
+    out.end();
+    return;
+  }
 
   // Let commander handle option-style tokens (e.g. --help, --version); only
   // reject unknown command names.
@@ -363,6 +376,14 @@ async function main(): Promise<void> {
     }
 
     if (process.env.AVOID_LOOP_RUN === "true") {
+      // Reject an ambiguous --output-format before running the command (createCLI already
+      // opened the scope; its startup lines go to stderr in JSON mode, so stdout stays a
+      // single clean document — the rejection envelope).
+      if (outputFormatConflict(process.argv.slice(2))) {
+        out.fail("INVALID_ARGUMENT", OUTPUT_FORMAT_CONFLICT_MSG);
+        if (!out.end()) process.exitCode = 1;
+        return;
+      }
       // One shot. In JSON mode make commander throw (exitOverride) instead of
       // calling process.exit() itself on a bad option, so the error reaches the
       // catch below and the envelope is still emitted.

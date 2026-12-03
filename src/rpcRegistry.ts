@@ -157,8 +157,10 @@ function parseChainMapObject(
     }
     for (const u of urls) {
       if (!isValidRpcUrl(u)) {
+        // Credential-safe echo (see redactRpcValueForDisplay): the invalid URL may hold a
+        // secret in its path/query/userinfo and won't parse through redactRpcUrl.
         throw new Error(
-          `RPC entry for chain ${chainId} has an invalid URL (${JSON.stringify(
+          `RPC entry for chain ${chainId} has an invalid URL (${redactRpcValueForDisplay(
             u,
           )}); expected an http(s)/ws(s) URL. Provide ${RPC_EXAMPLE}`,
         );
@@ -182,8 +184,10 @@ export function parseRpcEnv(raw?: string): ParsedRpc {
   // Legacy single-URL form: anything not starting with { or [ is one URL verbatim.
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
     if (!isValidRpcUrl(trimmed)) {
+      // Echo a credential-safe form: the raw value may carry an API key in its path/query
+      // (or userinfo), and being invalid it won't parse through redactRpcUrl.
       throw new Error(
-        `RPC "${trimmed}" is not a valid http(s)/ws(s) URL. Provide ${RPC_EXAMPLE}`,
+        `RPC "${redactRpcValueForDisplay(trimmed)}" is not a valid http(s)/ws(s) URL. Provide ${RPC_EXAMPLE}`,
       );
     }
     return { legacyUrl: trimmed, chains: new Map() };
@@ -765,6 +769,20 @@ export function redactRpcUrl(url: string): string {
  * ("scheme://user:pass@…") in any remaining URL-shaped substring are masked. Best-effort
  * and never throws — a value that does not look like a URL is left untouched.
  */
+/**
+ * Safe-for-display form of a possibly-INVALID RPC value, for echoing in a parse error.
+ * Keeps only scheme://host[:port] and drops userinfo, path, query and fragment — any of
+ * which can hold a credential (an API key in the path/query, or user:pass@ userinfo).
+ * Unlike redactRpcUrl this works on values that do NOT parse as a URL (which is exactly the
+ * case in a "not a valid URL" error), via pure string surgery. A value with no scheme://
+ * is reduced to "<redacted>" so a bare token is never echoed.
+ */
+export function redactRpcValueForDisplay(value: unknown): string {
+  const s = String(value ?? "");
+  const m = s.match(/^([a-z][a-z0-9+.-]*:\/\/)(?:[^/@\s]*@)?([^/?#\s]*)/i);
+  return m ? `${m[1]}${m[2]}` : "<redacted>";
+}
+
 export function redactUrlsInText(text: string, urls: string[] = []): string {
   let out = text;
   for (const u of urls) {

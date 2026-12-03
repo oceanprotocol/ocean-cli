@@ -17,6 +17,7 @@ import {
   setDefaultChainId,
   resolveDefaultChain,
   redactRpcUrl,
+  redactRpcValueForDisplay,
   __setChainProbeForTests,
   __resetRegistryForTests,
 } from "../src/rpcRegistry.js";
@@ -88,6 +89,26 @@ describe("rpcRegistry — redactRpcUrl", function () {
   });
 });
 
+describe("rpcRegistry — redactRpcValueForDisplay", function () {
+  it("keeps scheme://host[:port] and drops userinfo, path, query and fragment", function () {
+    // Even for an INVALID URL (a non-numeric port), which redactRpcUrl cannot parse.
+    const out = redactRpcValueForDisplay(
+      "https://user:pw@rpc.example:notaport/pathsecret?token=querysecret#frag",
+    );
+    expect(out).to.equal("https://rpc.example:notaport");
+    expect(out).to.not.contain("pathsecret");
+    expect(out).to.not.contain("querysecret");
+    expect(out).to.not.contain("user:pw");
+  });
+
+  it("reduces a scheme-less (bare token) value to <redacted>", function () {
+    expect(redactRpcValueForDisplay("super-secret-token")).to.equal(
+      "<redacted>",
+    );
+    expect(redactRpcValueForDisplay(undefined)).to.equal("<redacted>");
+  });
+});
+
 describe("rpcRegistry — parseRpcEnv", function () {
   it("keeps a legacy single-URL string verbatim (backwards compatible)", function () {
     const parsed = parseRpcEnv("http://localhost:8545");
@@ -98,6 +119,39 @@ describe("rpcRegistry — parseRpcEnv", function () {
   it("rejects a malformed legacy single URL (fail-fast, not deferred)", function () {
     expect(() => parseRpcEnv("not-a-url")).to.throw(/not a valid/i);
     expect(() => parseRpcEnv("ftp://nope.example")).to.throw(/not a valid/i);
+  });
+
+  it("does not leak path/query/userinfo secrets of an invalid legacy URL in the error", function () {
+    const bad =
+      "https://user:pw@rpc.example:notaport/pathsecret?token=querysecret";
+    let msg = "";
+    try {
+      parseRpcEnv(bad);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).to.match(/not a valid/i);
+    expect(msg).to.not.contain("pathsecret");
+    expect(msg).to.not.contain("querysecret");
+    expect(msg).to.not.contain("user:pw");
+    // The host is kept (it is not a credential, matching redactRpcUrl's policy).
+    expect(msg).to.contain("rpc.example");
+  });
+
+  it("does not leak secrets of an invalid URL inside a JSON RPC map", function () {
+    const raw = JSON.stringify({
+      "8996": "https://u:p@rpc.example:notaport/pathsecret?token=querysecret",
+    });
+    let msg = "";
+    try {
+      parseRpcEnv(raw);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).to.match(/invalid URL/i);
+    expect(msg).to.not.contain("pathsecret");
+    expect(msg).to.not.contain("querysecret");
+    expect(msg).to.not.contain("u:p@");
   });
 
   it("throws the verbatim message when RPC is unset", function () {

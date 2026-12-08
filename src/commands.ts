@@ -113,6 +113,7 @@ import {
   ServicePollFailure,
   preflightServicePorts,
   renderServiceJob,
+  isServiceReady,
   formatExpiry,
   statusLabel,
   isTerminal,
@@ -2582,6 +2583,7 @@ export class Commands {
     metadata?: ServiceMetadata;
     accept?: boolean;
     wait?: boolean;
+    waitReady?: boolean;
     timeout?: number;
     subsidyProviders?: string[];
     outputBucketId?: string;
@@ -2937,6 +2939,9 @@ export class Commands {
       // 9. Wait for Running (unless --wait false). The ServiceJob carries no secrets
       // (no userData field), so it goes into the JSON envelope verbatim.
       if (opts.wait === false) {
+        if (opts.waitReady) {
+          out.warn("Note: --wait-ready has no effect with --wait false.");
+        }
         out.info(
           `Check later with: npm run cli getServiceStatus ${job.serviceId}`,
         );
@@ -2945,6 +2950,11 @@ export class Commands {
         return job;
       }
 
+      if (opts.waitReady) {
+        out.info(
+          "Waiting for the workload to report readiness (past Running)...",
+        );
+      }
       try {
         const running = await pollServiceStatus(
           this.oceanNodeUrl,
@@ -2952,6 +2962,11 @@ export class Commands {
           job.serviceId,
           ServiceStatusNumber.Running,
           (opts.timeout ?? 600) * 1000,
+          undefined,
+          // --wait-ready: keep polling past Running until the workload answers.
+          // A node that never reports readiness (field absent) would never
+          // satisfy this, so the predicate is only installed when asked for.
+          opts.waitReady ? isServiceReady : undefined,
         );
         out.result(running, (j) => renderServiceJob(j));
         return running;

@@ -11,6 +11,10 @@ import {
   ComputeResourceRequest,
   ServicePortRequest,
   ServiceJob,
+  ServiceReadiness,
+  ServiceReadinessState,
+  ServiceImagePullProgress,
+  ServiceModelDownload,
   ServiceStatusNumber,
   ServiceTemplatePublic,
   TemplateResourceRequirement,
@@ -77,6 +81,140 @@ function colorForStatus(status: number, text: string): string {
   if (status === ServiceStatusNumber.Running) return chalk.green(text);
   if (TERMINAL_FAILURE_STATUSES.includes(status)) return chalk.red(text);
   return chalk.yellow(text);
+}
+
+// ---------------------------------------------------------------------------
+// 4.1b Service readiness & startup-progress formatters
+// ---------------------------------------------------------------------------
+//
+// Added for ocean.js's service-readiness types (lib >= 10.2.0). A container at
+// status Running (40) has only *started*; a model server (vLLM, llama.cpp,
+// ComfyUI, ...) may take minutes more before it answers requests. `readiness`
+// is the real "can I use this yet?" signal, and `imagePull` / `modelDownload`
+// explain why a long warm-up is taking so long. All three fields are optional
+// and routinely absent (nodes predating readiness reporting, or services with
+// no exposed port to probe), so every formatter is only ever called behind a
+// presence guard and never assumes a sub-field is set.
+//
+// Owner-only probe details (httpStatus, consecutiveFailures, lastError,
+// probedUrl, lastCheckedAt) are stripped by the node from SERVICE_LIST
+// responses, so they appear via getServiceStatus but not getServices. We never
+// branch on which command called us: presence is the signal — we render what
+// is there and omit what is not.
+
+// Node-supplied free-text (engine, lastError, modelId, ...) is rendered to the
+// user's terminal. Strip C0/C1 control characters — including ESC — so a
+// hostile or buggy node cannot inject ANSI escapes (cursor moves, screen
+// clears, color) or break the single-line layout, and cap the length so a huge
+// lastError cannot flood the screen. Pure; safe on any string.
+export function cleanNodeText(s: string, maxLen = 200): string {
+  // eslint-disable-next-line no-control-regex
+  const stripped = s.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+  return stripped.length > maxLen ? `${stripped.slice(0, maxLen - 1)}…` : stripped;
+}
+
+// Human-readable byte size. Returns "n/a" for a missing/negative value so the
+// progress formatters degrade gracefully on a partial object.
+export function formatBytes(n?: number): string {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "n/a";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let value = n;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i++;
+  }
+  const str =
+    i === 0 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, "");
+  return `${str}${units[i]}`;
+}
+
+// Colorize a readiness state: ready=green, waiting=yellow, failing=red,
+// unknown=dim. Mirrors colorForStatus.
+export function colorForReadiness(
+  state: ServiceReadinessState,
+  text: string,
+): string {
+  switch (state) {
+    case "ready":
+      return chalk.green(text);
+    case "waiting":
+      return chalk.yellow(text);
+    case "failing":
+      return chalk.red(text);
+    default:
+      return chalk.dim(text); // 'unknown'
+  }
+}
+
+// One-line readiness summary, e.g. "ready (vllm)" or
+// "failing (vllm) — HTTP 503, 3 consecutive failures". Owner-only diagnostics
+// are appended only when present AND the workload is not already ready (a 200
+// httpStatus on a ready probe is just noise). `engine` is a free-form string in
+// the lib type, so it is echoed verbatim.
+export function summarizeReadiness(r: ServiceReadiness): string {
+  const engine = r.engine ? ` (${cleanNodeText(r.engine, 40)})` : "";
+  const head = `${colorForReadiness(r.state, r.state)}${engine}`;
+  if (r.state === "ready") return head;
+
+  const details: string[] = [];
+  if (typeof r.httpStatus === "number") details.push(`HTTP ${r.httpStatus}`);
+  if (typeof r.consecutiveFailures === "number" && r.consecutiveFailures > 0) {
+    details.push(
+      `${r.consecutiveFailures} consecutive failure${
+        r.consecutiveFailures === 1 ? "" : "s"
+      }`,
+    );
+  }
+  if (r.lastError) details.push(`last error: ${cleanNodeText(r.lastError)}`);
+  return details.length ? `${head} — ${details.join(", ")}` : head;
+}
+
+// Readiness predicate for a --wait-ready poll: the container is Running AND the
+// workload reports it answers requests. Exported (and reused by startService)
+// so the production condition is the one under test, not a copy.
+export function isServiceReady(job: ServiceJob): boolean {
+  return (
+    job.status === ServiceStatusNumber.Running &&
+    job.readiness?.state === "ready"
+  );
+}
+
+// One-line image-pull summary, e.g. "extracting 820MB/1.2GB (68%)  layers 4/6".
+export function summarizeImagePull(p: ServiceImagePullProgress): string {
+  const bytes = `${formatBytes(p.downloadedBytes)}/${formatBytes(p.totalBytes)}`;
+  const pct =
+    typeof p.percent === "number" ? ` (${Math.round(p.percent)}%)` : "";
+  const layers =
+    typeof p.layersDone === "number" && typeof p.layersTotal === "number"
+      ? `  layers ${p.layersDone}/${p.layersTotal}`
+      : "";
+  // `phase` is a TS union but not enforced at runtime — it is node-controlled
+  // free text, so sanitize it like any other node string.
+  return `${cleanNodeText(p.phase, 40)} ${bytes}${pct}${layers}`;
+}
+
+// One-line model-download summary, e.g.
+// "TheBloke/... 3.1GB/7.0GB (44%)  files 2/5 (1 in flight)". `modelId` is
+// owner-only (stripped from SERVICE_LIST), so it is shown when present.
+export function summarizeModelDownload(m: ServiceModelDownload): string {
+  const id = m.modelId ? `${cleanNodeText(m.modelId, 80)} ` : "";
+  const total =
+    typeof m.totalBytes === "number" ? `/${formatBytes(m.totalBytes)}` : "";
+  const pct =
+    typeof m.percent === "number" ? ` (${Math.round(m.percent)}%)` : "";
+  const filesTotal =
+    typeof m.filesTotal === "number" ? `/${m.filesTotal}` : "";
+  const inFlight =
+    typeof m.filesInFlight === "number" && m.filesInFlight > 0
+      ? ` (${m.filesInFlight} in flight)`
+      : "";
+  // filesComplete is typed `number` but comes from the node; coerce so a
+  // non-number value cannot inject arbitrary text into the line.
+  const complete = typeof m.filesComplete === "number" ? m.filesComplete : 0;
+  return `${id}${formatBytes(
+    m.downloadedBytes,
+  )}${total}${pct}  files ${complete}${filesTotal}${inFlight}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -447,9 +585,20 @@ export async function pollServiceStatus(
   target: ServiceStatusNumber,
   timeoutMs = 600_000,
   notContainerId?: string,
+  // Optional readiness-aware stop condition. Defaults to "status reached
+  // target" so existing callers are unchanged; startService passes a predicate
+  // that also requires readiness 'ready' when --wait-ready is set.
+  waitUntil?: (job: ServiceJob) => boolean,
 ): Promise<ServiceJob> {
   const started = Date.now();
   let lastStatus: number | undefined;
+  let lastReadinessLine: string | undefined;
+  let lastReadinessState: ServiceReadinessState | undefined;
+  let lastImagePull: string | undefined;
+  let lastModelDownload: string | undefined;
+  let reachedTarget = false;
+  let warnedNoReadiness = false;
+  const reached = waitUntil ?? ((j: ServiceJob) => j.status === target);
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
@@ -490,7 +639,53 @@ export async function pollServiceStatus(
         );
       }
 
-      if (job.status === target) {
+      // Readiness transitions and image-pull / model-download progress are
+      // logged on change so a long warm-up shows *why* it is slow. Dedupe by
+      // the rendered line (not just the state) so a changing lastError /
+      // httpStatus while still 'failing' re-logs, but an identical many-layer
+      // pull tick does not spam.
+      if (job.readiness) {
+        lastReadinessState = job.readiness.state;
+        const line = summarizeReadiness(job.readiness);
+        if (line !== lastReadinessLine) {
+          lastReadinessLine = line;
+          out.info(`  readiness: ${line}`);
+        }
+      }
+      if (job.imagePull) {
+        const line = summarizeImagePull(job.imagePull);
+        if (line !== lastImagePull) {
+          lastImagePull = line;
+          out.info(`  image pull: ${line}`);
+        }
+      }
+      if (job.modelDownload) {
+        const line = summarizeModelDownload(job.modelDownload);
+        if (line !== lastModelDownload) {
+          lastModelDownload = line;
+          out.info(`  model: ${line}`);
+        }
+      }
+
+      // --wait-ready against a node that does not report readiness can only
+      // ever time out (the predicate is never satisfied). Warn once so the user
+      // is not left watching silent output for the full timeout.
+      if (
+        waitUntil &&
+        job.status === target &&
+        !job.readiness &&
+        !warnedNoReadiness
+      ) {
+        warnedNoReadiness = true;
+        out.warn(
+          "  (this node reports no readiness for the service; --wait-ready can only time out — consider dropping it)",
+        );
+      }
+
+      // `job` is already the non-outgoing container (selected above), so the
+      // predicate alone decides success — no extra container check needed.
+      if (job.status === target) reachedTarget = true;
+      if (reached(job)) {
         return job;
       }
 
@@ -510,10 +705,20 @@ export async function pollServiceStatus(
     }
 
     if (Date.now() - started > timeoutMs) {
+      // With a readiness predicate, "reach Running" is misleading when the
+      // container *did* reach Running but never became ready — say which.
+      const secs = Math.round(timeoutMs / 1000);
+      const base = `Timed out after ${secs}s waiting for service ${serviceId} to reach ${statusLabel(
+        target,
+      )}`;
       throw new Error(
-        `Timed out after ${Math.round(
-          timeoutMs / 1000,
-        )}s waiting for service ${serviceId} to reach ${statusLabel(target)}`,
+        waitUntil
+          ? reachedTarget
+            ? `${base} and report readiness 'ready' (last readiness: ${
+                lastReadinessState ?? "not reported"
+              })`
+            : `${base} (never reached ${statusLabel(target)})`
+          : base,
       );
     }
 
@@ -644,6 +849,20 @@ export function renderServiceJob(
     lines.push(
       `  requested host ports: ${JSON.stringify(job.requestedHostPorts)}`,
     );
+  }
+
+  // Readiness + startup progress (all optional; absent on nodes predating
+  // readiness reporting, or services with no port to probe). Readiness is the
+  // field users care about most — Running (40) only means the container
+  // started, not that the workload answers requests.
+  if (job.readiness) {
+    lines.push(`  readiness: ${summarizeReadiness(job.readiness)}`);
+  }
+  if (job.imagePull) {
+    lines.push(`  image pull: ${summarizeImagePull(job.imagePull)}`);
+  }
+  if (job.modelDownload) {
+    lines.push(`  model: ${summarizeModelDownload(job.modelDownload)}`);
   }
 
   const p = job.payment ?? {};

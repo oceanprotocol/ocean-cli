@@ -310,7 +310,7 @@ ocean-cli stopService <serviceId>
 
 A node publishes *service templates*: predefined services (image, ports, command, recommended resources, and the variables you may set). `startTemplate` resolves everything `startService` needs from the template and the node, in this order:
 
-1. Offline checks: `[params]` (an inline JSON object or a path to a JSON file, using the `startService --from-json` keys — but **not** the image-defining ones: `template`, `image`, `tag`, `checksum`, `dockerfile` and `additionalDockerFiles` are rejected, since the image comes from the template. The supported overrides are `env`, `duration`, `paymentToken`, `resources`, `userData`/`userDataFile`, `ports`, `cmd`, `entrypoint`, `outputBucketId`, `chainId`, `subsidyProviders`, `accept`, `wait`, `timeout`), `--set`, `--user-data`, `--user-data-file`, `--resources`, `--subsidyProviders`. Any problem stops before the network.
+1. Offline checks: `[params]` (an inline JSON object or a path to a JSON file, using the `startService --from-json` keys — but **not** the image-defining ones: `template`, `image`, `tag`, `checksum`, `dockerfile` and `additionalDockerFiles` are rejected, since the image comes from the template. The supported overrides are `env`, `duration`, `paymentToken`, `resources`, `userData`/`userDataFile`, `ports`, `cmd`, `entrypoint`, `buckets`, `outputBucketId`, `chainId`, `subsidyProviders`, `accept`, `wait`, `timeout`), `--set`, `--user-data`, `--user-data-file`, `--resources`, `--subsidyProviders`. Any problem stops before the network.
 2. Payment chain: `--chainId` → `params.chainId` → the active chain.
 3. Variables (`userData`), merged later-wins: `params.userData`/`userDataFile` → `--user-data-file` → `--user-data` → `--set`.
 4. Fetch templates and environments from the node.
@@ -377,11 +377,12 @@ Ready-to-edit examples are in [`metadata/jobs/`](metadata/jobs/).
 | `serviceIds` | array | no | Strings or `null`; length must equal `datasets` |
 | `algoServiceId` | string | no | Non-empty |
 | `subsidyProviders` | array or `"none"` | no | Addresses (may be `[]`) or `"none"`; absent = node defaults |
+| `buckets` | array | no | User-mounted persistent-storage buckets. Each entry a `"bucketId"` / `"bucketId:ro"` / `"bucketId:rw"` string (as `--bucket`) or `{"bucketId": string, "mode"?: "ro"\|"rw"}` (default `ro`); `[]` means none |
 | `accept` | boolean | no | Skip the payment prompt |
 
-**`startFreeCompute`** allows `datasets`, `algorithm`, `env`, `output`, `serviceIds`, `algoServiceId`
-and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subsidyProviders` and
-`accept` are rejected: a free job has no payment.
+**`startFreeCompute`** allows `datasets`, `algorithm`, `env`, `output`, `serviceIds`, `algoServiceId`,
+`buckets` and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`,
+`subsidyProviders` and `accept` are rejected: a free job has no payment.
 
 **`startService`**
 
@@ -406,6 +407,7 @@ and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subs
 | `chainId` | number | no | Integer >= 1 |
 | `subsidyProviders` | array or `"none"` | no | As `startCompute` |
 | `outputBucketId` | string | no | Non-empty |
+| `buckets` | array | no | User-mounted persistent-storage buckets. Same entry rules as `startCompute`'s `buckets` (string shorthand or `{"bucketId", "mode"?}`); immutable across `restartService` |
 | `accept` | boolean | no | |
 | `wait` | boolean | no | |
 | `timeout` | number | no | Integer >= 1 (seconds) |
@@ -472,13 +474,18 @@ Named forms: `--name --symbol --initial-users --transferable`, and `--address --
 ### Persistent storage
 
 ```bash
-ocean-cli createBucket [accessListAddress]                 # omit for owner-only access
+ocean-cli createBucket [accessListAddress] [-w 0xRwList]    # omit for owner-only access; -w adds a read-write member
 ocean-cli addFileToBucket <bucketId> ./file.csv [fileName] # name defaults to the file's basename
 ocean-cli listBuckets [--owner 0xOwner]                    # defaults to the signer
 ocean-cli listFilesInBucket <bucketId>
 ocean-cli getFileObject <bucketId> <fileName>              # file-object descriptor
 ocean-cli downloadBucketFile <bucketId> <fileName> [destPath] [offset]  # pull the file to disk; offset resumes/appends
 ocean-cli deleteFile <bucketId> <fileName>
+
+# Paid nodes (buckets priced as packs):
+ocean-cli listPacks [-c 8996]                              # public; the packs a node sells
+ocean-cli createBucket -c 8996 -t 0xToken -p 10gb-30d [--accept]   # buy a pack while creating
+ocean-cli payBucket <bucketId> -c 8996 -t 0xToken -p 10gb-30d [--accept]  # renew / upgrade / finish a pendingRecovery
 ```
 
 `downloadBucketFile` (alias `downloadFromBucket`) streams the file to
@@ -494,6 +501,24 @@ node that doesn't, the command reports the error and keeps the partial file.
 # Resume: a 6-byte partial ("hello ") is already on disk; fetch the rest from byte 6
 ocean-cli downloadBucketFile <bucketId> alice-bob.txt ./out 6
 ```
+
+**Paid buckets.** When a node charges for storage, buckets are sold as **packs**
+(a fixed size + duration + price). Run `listPacks` to see them, then pass
+`-c <chainId> -t <token> -p <packId>` to `createBucket` (buy while creating) or
+`payBucket` (renew, upgrade, or finish recovery). The CLI quotes the cost, asks
+you to confirm (skip with `--accept`; required in non-TTY / `--output json`
+contexts), then funds and authorizes escrow for you before the node settles the
+payment. If a create reports `pendingRecovery`, the payment was taken but the
+bucket's validity was not finalized: **do not re-create** (that charges again) —
+run the `payBucket` command the CLI prints to finish it. `--write`/`-w` adds a
+read-write access-list member (read/write sharing must be enabled on the node).
+
+A paid `createBucket` always uses an **idempotency key** (= the bucket id): it is
+printed before paying, and if the create fails or its response is lost, re-running
+with `--idempotency-key <that-id>` (or `payBucket <that-id> …`) completes the
+*same* bucket instead of charging again. Pass your own `--idempotency-key` to make
+a re-run safe; otherwise the CLI generates one and prints it (and prints the exact
+recovery command on failure).
 
 ### Auth tokens
 
@@ -591,7 +616,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 
 ## Command reference
 
-82 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
+84 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
 
 | Command | Aliases | Arguments | Options |
 | --- | --- | --- | --- |
@@ -658,7 +683,9 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `addToAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
 | `checkAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
 | `removeFromAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
-| `createBucket` | | `[accessListAddress]` | |
+| `createBucket` | | `[accessListAddress]` | `-w, --write`, `-c, --chainId`, `-t, --token`, `-p, --packId`, `-s, --subsidy`, `--accept`, `--idempotency-key` |
+| `listPacks` | | | `-c, --chainId` |
+| `payBucket` | | `<bucketId>` | `-c, --chainId`, `-t, --token`, `-p, --packId`, `-s, --subsidy`, `--accept` |
 | `addFileToBucket` | | `<bucketId> <filePath> [fileName]` | |
 | `listBuckets` | | | `-o, --owner` |
 | `listFilesInBucket` | | `<bucketId>` | |

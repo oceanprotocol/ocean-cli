@@ -2,7 +2,11 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { ethers } from "ethers";
-import { ServicePortRequest } from "@oceanprotocol/lib";
+import {
+  ServicePortRequest,
+  BucketMount,
+  BucketMountMode,
+} from "@oceanprotocol/lib";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -37,6 +41,8 @@ export interface ComputeSpec {
   algoServiceId?: string;
   /** Tri-state: undefined = node defaults, [] = none, list = checksummed addresses. */
   subsidyProviders?: string[];
+  /** User-mounted persistent-storage buckets (ocean-node #1679). */
+  buckets?: BucketMount[];
   accept?: boolean;
 }
 
@@ -61,6 +67,8 @@ export interface ServiceSpec {
   chainId?: number;
   subsidyProviders?: string[];
   outputBucketId?: string;
+  /** User-mounted persistent-storage buckets (ocean-node #1679). */
+  buckets?: BucketMount[];
   accept?: boolean;
   wait?: boolean;
   timeout?: number;
@@ -79,6 +87,7 @@ export interface ComputeFileInputs {
   algoSvcId: string;
   chainId?: number;
   subsidyProviders?: string[];
+  buckets?: BucketMount[];
   accept?: boolean;
 }
 
@@ -106,6 +115,7 @@ export interface ServiceFileInputs {
   timeout?: number;
   subsidyProviders?: string[];
   outputBucketId?: string;
+  buckets?: BucketMount[];
   chainId?: number;
 }
 
@@ -532,6 +542,7 @@ const COMPUTE_COMMON_KEYS = [
   "serviceIds",
   "algoServiceId",
   "chainId",
+  "buckets",
 ];
 const COMPUTE_PAID_KEYS = [
   "maxJobDuration",
@@ -560,10 +571,92 @@ const SERVICE_KEYS = [
   "chainId",
   "subsidyProviders",
   "outputBucketId",
+  "buckets",
   "accept",
   "wait",
   "timeout",
 ];
+
+// Normalise a `buckets` value into BucketMount[] (user-mounted persistent-storage buckets,
+// ocean-node #1679). Each entry is either a shorthand string using the same grammar as the
+// CLI `--bucket` token (`bucketId`, `bucketId:ro` or `bucketId:rw`, default ro) or an object
+// `{ bucketId, mode? }`. Collects every problem onto `f` rather than throwing, matching the rest
+// of the validator; returns undefined when anything was wrong (so a partial list is never
+// surfaced) or when the list is empty (same "no mounts" result as the CLI flag). Kept in step
+// with parseBucketMounts in commands.ts.
+function normalizeBucketMounts(
+  v: unknown,
+  f: Fields,
+): BucketMount[] | undefined {
+  if (!Array.isArray(v)) {
+    f.err("buckets", `must be an array of bucket mounts (got ${typeName(v)})`);
+    return undefined;
+  }
+  const isMode = (m: unknown): m is BucketMountMode => m === "ro" || m === "rw";
+  const out: BucketMount[] = [];
+  let ok = true;
+  v.forEach((item, i) => {
+    if (typeof item === "string") {
+      // Same grammar as the CLI --bucket token: bucketId[:ro|:rw].
+      const [bucketId, mode, ...extra] = item.split(":").map((p) => p.trim());
+      if (!bucketId || extra.length) {
+        f.err(
+          `buckets[${i}]`,
+          'must be "bucketId", "bucketId:ro" or "bucketId:rw"',
+        );
+        ok = false;
+      } else if (mode === undefined) {
+        out.push({ bucketId });
+      } else if (isMode(mode)) {
+        out.push({ bucketId, mode });
+      } else {
+        f.err(`buckets[${i}]`, `mode must be "ro" or "rw" (got "${mode}")`);
+        ok = false;
+      }
+    } else if (isPlainObject(item)) {
+      let itemOk = true;
+      for (const k of Object.keys(item)) {
+        if (k !== "bucketId" && k !== "mode") {
+          f.err(`buckets[${i}].${k}`, "unknown key");
+          ok = false;
+          itemOk = false;
+        }
+      }
+      const bucketId = item.bucketId;
+      if (typeof bucketId !== "string" || bucketId.trim() === "") {
+        f.err(
+          `buckets[${i}].bucketId`,
+          `must be a non-empty string (got ${typeName(bucketId)})`,
+        );
+        ok = false;
+        itemOk = false;
+      }
+      const mode = item.mode;
+      if (mode !== undefined && !isMode(mode)) {
+        const got = typeof mode === "string" ? `"${mode}"` : typeName(mode);
+        f.err(`buckets[${i}].mode`, `must be "ro" or "rw" (got ${got})`);
+        ok = false;
+        itemOk = false;
+      }
+      if (itemOk) {
+        const id = (bucketId as string).trim();
+        out.push(
+          mode === undefined
+            ? { bucketId: id }
+            : { bucketId: id, mode: mode as BucketMountMode },
+        );
+      }
+    } else {
+      f.err(
+        `buckets[${i}]`,
+        `must be a bucketId string or an object {bucketId, mode?} (got ${typeName(item)})`,
+      );
+      ok = false;
+    }
+  });
+  // Empty list behaves like no flag (parseBucketMounts returns undefined for [] too).
+  return ok ? (out.length ? out : undefined) : undefined;
+}
 
 export function validateComputeSpec(
   raw: Record<string, unknown>,
@@ -678,6 +771,7 @@ export function validateComputeSpec(
     }
   }
 
+  const rawBuckets = f.get("buckets");
   const spec: ComputeSpec = {
     datasets: datasets ?? [],
     algorithm: algorithm ?? "",
@@ -686,6 +780,10 @@ export function validateComputeSpec(
     serviceIds,
     algoServiceId: f.string("algoServiceId"),
     chainId: f.integer("chainId"),
+    buckets:
+      rawBuckets === undefined
+        ? undefined
+        : normalizeBucketMounts(rawBuckets, f),
   };
   if (!opts.free) {
     spec.maxJobDuration = f.integer("maxJobDuration", true);
@@ -860,6 +958,10 @@ export function validateServiceSpec(
   const ports =
     rawPorts === undefined ? undefined : normalizeServicePorts(rawPorts, f);
 
+  const rawBuckets = f.get("buckets");
+  const buckets =
+    rawBuckets === undefined ? undefined : normalizeBucketMounts(rawBuckets, f);
+
   const userData = f.object("userData");
   const userDataFile = f.file("userDataFile", opts.baseDir);
   if (f.get("userData") !== undefined && f.get("userDataFile") !== undefined) {
@@ -889,6 +991,7 @@ export function validateServiceSpec(
     chainId: f.integer("chainId"),
     subsidyProviders: f.subsidyProviders("subsidyProviders"),
     outputBucketId: f.string("outputBucketId"),
+    buckets,
     accept: f.boolean("accept"),
     wait: f.boolean("wait"),
     timeout: f.integer("timeout"),
@@ -928,6 +1031,7 @@ export function computeSpecToInputs(spec: ComputeSpec): ComputeFileInputs {
     algoSvcId: spec.algoServiceId ?? "",
     chainId: spec.chainId,
     subsidyProviders: spec.subsidyProviders,
+    buckets: spec.buckets,
     accept: spec.accept,
   };
 }
@@ -960,6 +1064,7 @@ export function serviceSpecToInputs(spec: ServiceSpec): ServiceFileInputs {
     timeout: spec.timeout,
     subsidyProviders: spec.subsidyProviders,
     outputBucketId: spec.outputBucketId,
+    buckets: spec.buckets,
     chainId: spec.chainId,
   };
 }

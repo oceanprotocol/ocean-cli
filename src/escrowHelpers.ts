@@ -1,5 +1,9 @@
 import { Contract, Signer, getAddress, isCallException, isError } from "ethers";
-import { EscrowContract } from "@oceanprotocol/lib";
+import {
+  EscrowContract,
+  amountToUnits,
+  unitsToAmount,
+} from "@oceanprotocol/lib";
 
 type AbiEntry = {
   type?: string;
@@ -119,4 +123,117 @@ export async function escrowContractFor(
     undefined,
     legacyEscrowAbi(escrow.getDefaultAbi()),
   );
+}
+
+/**
+ * The escrow quote the node returns for a persistent-storage pack payment.
+ * IMPORTANT: `amount` is already in HUMAN token units (NOT wei) — unlike the compute flow, it must
+ * be passed to the escrow helpers as-is, never through `unitsToAmount`.
+ */
+export interface StoragePaymentQuote {
+  escrowAddress: string;
+  token: string;
+  payee: string;
+  amount: string;
+  chainId: number;
+  minLockSeconds: number;
+}
+
+/**
+ * Make sure the signer has escrow funds + an authorization for `quote.payee` sufficient to pay for a
+ * storage pack, so the node's subsequent create/pay can lock + claim. Deposits the shortfall and
+ * authorizes the node when either is missing. Mirrors the compute escrow flow, but the quote amount
+ * is already human-readable (see StoragePaymentQuote), so it is used directly. Returns ok=false with
+ * a user-facing message instead of throwing on an insufficient-funds outcome.
+ */
+export async function ensureStorageEscrow(
+  signer: Signer,
+  quote: StoragePaymentQuote,
+  log: (msg: string) => void,
+): Promise<{ ok: boolean; message?: string }> {
+  const escrow = await escrowContractFor(quote.escrowAddress, signer, quote.chainId);
+  const amountHuman = quote.amount; // HUMAN units — do NOT unitsToAmount this.
+  const minLock = String(quote.minLockSeconds);
+  const payer = await signer.getAddress();
+  const token = getAddress(quote.token);
+  const payee = getAddress(quote.payee);
+
+  const requiredUnits = BigInt(
+    (await amountToUnits(signer, quote.token, amountHuman)).toString(),
+  );
+  // Authorize the node for 10x the pack cost so a renewal started before the previous lock settles is
+  // not rejected. Computed in base units then formatted, to avoid float noise (e.g. 1.1*10 =
+  // 11.000000000000002, which parseUnits would reject on a <18-decimal token).
+  const ceilingHuman = await unitsToAmount(
+    signer,
+    quote.token,
+    (requiredUnits * 10n).toString(),
+  );
+
+  // Lets the lib create/repair the authorization and deposit if it can; the explicit confirm below
+  // covers the case where its back-to-back txs are swallowed (nonce collision on a fast chain). Keep
+  // its verdict so a failure the manual checks don't catch still surfaces the lib's own message.
+  const verify = await escrow.verifyFundsForEscrowPayment(
+    quote.token,
+    quote.payee,
+    amountHuman,
+    ceilingHuman,
+    minLock,
+    "10",
+  );
+  const availableUnits = async (): Promise<bigint> => {
+    const funds = await escrow.getUserFunds(payer, token);
+    return BigInt((funds.available ?? funds[0]).toString());
+  };
+
+  let available = await availableUnits();
+  if (available < requiredUnits) {
+    const shortfallUnits = requiredUnits - available;
+    const shortfall = await unitsToAmount(
+      signer,
+      quote.token,
+      shortfallUnits.toString(),
+    );
+    log(`Depositing ${shortfall} into escrow...`);
+    const tokenContract = new Contract(
+      quote.token,
+      ["function approve(address spender, uint256 amount) returns (bool)"],
+      signer,
+    );
+    const approveTx = await tokenContract.approve(
+      getAddress(quote.escrowAddress),
+      shortfallUnits,
+    );
+    await approveTx.wait();
+    const depositTx = await escrow.deposit(quote.token, shortfall);
+    if (depositTx) await depositTx.wait();
+    available = await availableUnits();
+  }
+  if (available < requiredUnits) {
+    const detail =
+      verify && verify.isValid === false && verify.message ? ` (${verify.message})` : "";
+    return {
+      ok: false,
+      message:
+        `Escrow balance for token ${quote.token} is below the pack cost (${amountHuman}) and the ` +
+        `deposit did not land${detail}. Deposit manually and retry:\n  npm run cli depositEscrow ${quote.token} ${amountHuman}`,
+    };
+  }
+
+  let auths = await escrow.getAuthorizations(token, payer, payee);
+  if (!auths || auths.length === 0) {
+    log("Authorizing the node for escrow payment...");
+    const authorizeTx = await escrow.authorize(token, payee, ceilingHuman, minLock, "10");
+    if (authorizeTx) await authorizeTx.wait();
+    auths = await escrow.getAuthorizations(token, payer, payee);
+  }
+  if (!auths || auths.length === 0) {
+    const detail =
+      verify && verify.isValid === false && verify.message ? ` (${verify.message})` : "";
+    return {
+      ok: false,
+      message: `Escrow authorization for the node is missing after authorize${detail}.`,
+    };
+  }
+  return { ok: true };
 }

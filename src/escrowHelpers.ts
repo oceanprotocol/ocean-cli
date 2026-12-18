@@ -4,6 +4,7 @@ import {
   amountToUnits,
   unitsToAmount,
 } from "@oceanprotocol/lib";
+import { getConfigFor } from "./rpcRegistry.js";
 
 type AbiEntry = {
   type?: string;
@@ -141,17 +142,43 @@ export interface StoragePaymentQuote {
 
 /**
  * Make sure the signer has escrow funds + an authorization for `quote.payee` sufficient to pay for a
- * storage pack, so the node's subsequent create/pay can lock + claim. Deposits the shortfall and
- * authorizes the node when either is missing. Mirrors the compute escrow flow, but the quote amount
- * is already human-readable (see StoragePaymentQuote), so it is used directly. Returns ok=false with
- * a user-facing message instead of throwing on an insufficient-funds outcome.
+ * storage pack, so the node's subsequent create/pay can lock + claim. First fails closed if the
+ * node's quoted escrow address is not the one configured for the quoted chain (never approve/deposit
+ * to a node-chosen contract). Then deposits the shortfall (the pack cost, not the authorization
+ * ceiling) and (re-)authorizes the node when the existing authorization is missing or insufficient.
+ * Mirrors the compute escrow flow, but the quote amount is already human-readable (see
+ * StoragePaymentQuote), so it is used directly. Returns ok=false with a user-facing message instead
+ * of throwing on an insufficient-funds / mismatched-escrow outcome.
  */
 export async function ensureStorageEscrow(
   signer: Signer,
   quote: StoragePaymentQuote,
   log: (msg: string) => void,
 ): Promise<{ ok: boolean; message?: string }> {
-  const escrow = await escrowContractFor(quote.escrowAddress, signer, quote.chainId);
+  // The escrow address is a configuration constant, never a node response. A node that quotes the
+  // requested chain + token but its OWN escrow address would otherwise capture the token approval and
+  // the deposit below. Fail closed: compare the quote against the escrow configured for the quoted
+  // chain before any approve/deposit, and refuse on a mismatch (or when no escrow is configured).
+  const configuredEscrow = getConfigFor(quote.chainId)?.escrow;
+  if (!configuredEscrow) {
+    return {
+      ok: false,
+      message:
+        `No escrow address is configured for chain ${quote.chainId}, so the node's quoted escrow ` +
+        `cannot be verified. Set ADDRESS_FILE for this chain, or use a supported chain.`,
+    };
+  }
+  const escrowAddress = getAddress(configuredEscrow);
+  if (getAddress(quote.escrowAddress) !== escrowAddress) {
+    return {
+      ok: false,
+      message:
+        `The node quoted escrow ${quote.escrowAddress}, but chain ${quote.chainId} is configured ` +
+        `with ${configuredEscrow}. Refusing to approve or deposit to an unexpected escrow.`,
+    };
+  }
+
+  const escrow = await escrowContractFor(escrowAddress, signer, quote.chainId);
   const amountHuman = quote.amount; // HUMAN units — do NOT unitsToAmount this.
   const minLock = String(quote.minLockSeconds);
   const payer = await signer.getAddress();
@@ -163,21 +190,21 @@ export async function ensureStorageEscrow(
   );
   // Authorize the node for 10x the pack cost so a renewal started before the previous lock settles is
   // not rejected. Computed in base units then formatted, to avoid float noise (e.g. 1.1*10 =
-  // 11.000000000000002, which parseUnits would reject on a <18-decimal token).
-  const ceilingHuman = await unitsToAmount(
-    signer,
-    quote.token,
-    (requiredUnits * 10n).toString(),
-  );
+  // 11.000000000000002, which parseUnits would reject on a <18-decimal token). This is an
+  // AUTHORIZATION ceiling only — never the amount deposited.
+  const ceilingUnits = requiredUnits * 10n;
+  const ceilingHuman = await unitsToAmount(signer, quote.token, ceilingUnits.toString());
 
-  // Lets the lib create/repair the authorization and deposit if it can; the explicit confirm below
-  // covers the case where its back-to-back txs are swallowed (nonce collision on a fast chain). Keep
-  // its verdict so a failure the manual checks don't catch still surfaces the lib's own message.
+  // Lets the lib create/repair the authorization and deposit the shortfall if it can; the explicit
+  // checks below cover the case where its back-to-back txs are swallowed (nonce collision on a fast
+  // chain). Pass `amountHuman` (NOT the 10x ceiling) as both the deposit target and maxLockedAmount:
+  // the lib funds the LARGER of the two, so passing the ceiling here would deposit 10x the quote. The
+  // 10x figure is applied separately as an authorization ceiling below.
   const verify = await escrow.verifyFundsForEscrowPayment(
     quote.token,
     quote.payee,
     amountHuman,
-    ceilingHuman,
+    amountHuman,
     minLock,
     "10",
   );
@@ -200,10 +227,7 @@ export async function ensureStorageEscrow(
       ["function approve(address spender, uint256 amount) returns (bool)"],
       signer,
     );
-    const approveTx = await tokenContract.approve(
-      getAddress(quote.escrowAddress),
-      shortfallUnits,
-    );
+    const approveTx = await tokenContract.approve(escrowAddress, shortfallUnits);
     await approveTx.wait();
     const depositTx = await escrow.deposit(quote.token, shortfall);
     if (depositTx) await depositTx.wait();
@@ -220,14 +244,25 @@ export async function ensureStorageEscrow(
     };
   }
 
-  let auths = await escrow.getAuthorizations(token, payer, payee);
-  if (!auths || auths.length === 0) {
+  // A NON-EMPTY authorization array is not proof of sufficiency: the verifier rejects an existing
+  // authorization whose remaining ceiling is too small or whose expiry cannot cover the lock horizon
+  // (verify.isValid === false). (Re-)authorize the 10x ceiling when there is no authorization, when
+  // the verifier rejected the existing one, or when its ceiling is below the 10x target. Escrow v2's
+  // authorize overwrites in place (keeping current locks), so this repairs an insufficient record
+  // instead of reporting a false success that settlement would reject node-side.
+  let auths = Array.from((await escrow.getAuthorizations(token, payer, payee)) ?? []);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const current: any = auths.length > 0 ? auths[0] : undefined;
+  const currentCeiling = current
+    ? BigInt((current.maxLockedAmount ?? current[1] ?? 0).toString())
+    : 0n;
+  if (!current || verify?.isValid === false || currentCeiling < ceilingUnits) {
     log("Authorizing the node for escrow payment...");
     const authorizeTx = await escrow.authorize(token, payee, ceilingHuman, minLock, "10");
     if (authorizeTx) await authorizeTx.wait();
-    auths = await escrow.getAuthorizations(token, payer, payee);
+    auths = Array.from((await escrow.getAuthorizations(token, payer, payee)) ?? []);
   }
-  if (!auths || auths.length === 0) {
+  if (auths.length === 0) {
     const detail =
       verify && verify.isValid === false && verify.message ? ` (${verify.message})` : "";
     return {

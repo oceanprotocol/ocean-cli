@@ -506,7 +506,7 @@ ocean-cli downloadBucketFile <bucketId> alice-bob.txt ./out 6
 (a fixed size + duration + price). Run `listPacks` to see them, then pass
 `-c <chainId> -t <token> -p <packId>` to `createBucket` (buy while creating) or
 `payBucket` (renew, upgrade, or finish recovery). The CLI quotes the cost, asks
-you to confirm (skip with `--accept`; required in non-TTY / `--output json`
+you to confirm (skip with `--accept`; required in non-TTY / `--output-format json`
 contexts), then funds and authorizes escrow for you before the node settles the
 payment. If a create reports `pendingRecovery`, the payment was taken but the
 bucket's validity was not finalized: **do not re-create** (that charges again) —

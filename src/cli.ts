@@ -4814,7 +4814,11 @@ export async function createCLI() {
       "-s, --subsidy <addresses>",
       "Comma-separated subsidy-provider addresses (optional)",
     )
-    .option("--accept [boolean]", "Skip the payment confirmation prompt (paid node)")
+    .option(
+      "--accept [boolean]",
+      "Skip the payment confirmation prompt (paid node)",
+      toBoolean,
+    )
     .option(
       "--idempotency-key <uuid>",
       "Reuse this UUID (= the bucket id) to retry a paid create without double-charging",
@@ -4856,7 +4860,11 @@ export async function createCLI() {
       "-s, --subsidy <addresses>",
       "Comma-separated subsidy-provider addresses (optional)",
     )
-    .option("--accept [boolean]", "Skip the payment confirmation prompt")
+    .option(
+      "--accept [boolean]",
+      "Skip the payment confirmation prompt",
+      toBoolean,
+    )
     .action(async (bucketId, options) => {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);

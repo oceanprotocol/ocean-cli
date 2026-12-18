@@ -1,6 +1,8 @@
 import { expect } from "chai";
-import { ProviderInstance } from "@oceanprotocol/lib";
+import { ConfigHelper, ProviderInstance } from "@oceanprotocol/lib";
 import { Commands } from "../src/commands.js";
+import { ensureStorageEscrow } from "../src/escrowHelpers.js";
+import { clearConfigCache } from "../src/rpcRegistry.js";
 import { out } from "../src/output.js";
 
 // Offline unit tests for the paid persistent-storage bucket commands: request wiring, input
@@ -444,5 +446,90 @@ describe("paid persistent-storage buckets (unit)", () => {
     // A bad entry fails closed (returns null, out.fail recorded).
     expect(parse("not-an-address")).to.equal(null);
     expect(fails[0]?.code).to.equal("INVALID_ARGUMENT");
+  });
+});
+
+// The escrow address is a configuration constant, never a node response. These exercise the REAL
+// ensureStorageEscrow (not the injected stub used above): a node that quotes the requested chain +
+// token but its own escrow address must be rejected BEFORE any token approval/deposit. The guard
+// returns before the signer or any contract is touched, so a signer that throws on first use proves
+// no approval path was reached.
+describe("ensureStorageEscrow escrow-address guard (unit)", () => {
+  const CONFIGURED = "0x1000000000000000000000000000000000000001";
+  const ATTACKER = "0x2000000000000000000000000000000000000002";
+  const ESC_TOKEN = "0x3000000000000000000000000000000000000003";
+  const ESC_PAYEE = "0x4000000000000000000000000000000000000004";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let origGetConfig: any;
+
+  // Force getConfigFor(chainId) to a controlled config, so the guard has a known configured escrow to
+  // compare against without needing ADDRESS_FILE or a bundled chain. getConfigFor memoizes, so clear
+  // its cache around the stub.
+  function stubConfig(escrow: string | undefined) {
+    origGetConfig = ConfigHelper.prototype.getConfig;
+    ConfigHelper.prototype.getConfig = function () {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return (escrow ? { escrow } : {}) as any;
+    };
+    clearConfigCache();
+  }
+
+  afterEach(() => {
+    if (origGetConfig) ConfigHelper.prototype.getConfig = origGetConfig;
+    origGetConfig = undefined;
+    clearConfigCache();
+  });
+
+  // A signer whose use (getAddress is the first signer touch, and it happens only AFTER the escrow
+  // contract is built — past the point the guard must stop) flips a flag and throws.
+  function trippingSigner(used: { value: boolean }) {
+    return {
+      getAddress: async () => {
+        used.value = true;
+        throw new Error("signer used — guard did not stop before the approval path");
+      },
+      provider: { getNetwork: async () => ({ chainId: 8996n }) },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any;
+  }
+
+  it("rejects a quote whose escrow differs from the configured escrow — no approval", async () => {
+    stubConfig(CONFIGURED);
+    const used = { value: false };
+    const res = await ensureStorageEscrow(
+      trippingSigner(used),
+      {
+        escrowAddress: ATTACKER,
+        token: ESC_TOKEN,
+        payee: ESC_PAYEE,
+        amount: "9",
+        chainId: 8996,
+        minLockSeconds: 360,
+      },
+      () => {},
+    );
+    expect(res.ok).to.equal(false);
+    expect(res.message).to.match(/Refusing to approve or deposit/i);
+    expect(used.value, "no signer/approval path should run on a mismatch").to.equal(false);
+  });
+
+  it("rejects when no escrow is configured for the chain — no approval", async () => {
+    stubConfig(undefined);
+    const used = { value: false };
+    const res = await ensureStorageEscrow(
+      trippingSigner(used),
+      {
+        escrowAddress: ATTACKER,
+        token: ESC_TOKEN,
+        payee: ESC_PAYEE,
+        amount: "9",
+        chainId: 8996,
+        minLockSeconds: 360,
+      },
+      () => {},
+    );
+    expect(res.ok).to.equal(false);
+    expect(res.message).to.match(/No escrow address is configured/i);
+    expect(used.value).to.equal(false);
   });
 });

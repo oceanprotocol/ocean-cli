@@ -6,6 +6,11 @@ import {
 } from "@oceanprotocol/lib";
 import { getConfigFor } from "./rpcRegistry.js";
 
+// Clock-skew buffer (seconds) added to the required lock horizon when judging an authorization's
+// expiry, matching the lib's verifier (Escrow EXPIRY_BUFFER_SECONDS): createLock runs later against
+// block.timestamp, so an expiry only barely ahead of "now + lock seconds" can still be too short.
+const ESCROW_EXPIRY_BUFFER_SECONDS = 120;
+
 type AbiEntry = {
   type?: string;
   name?: string;
@@ -244,30 +249,58 @@ export async function ensureStorageEscrow(
     };
   }
 
-  // A NON-EMPTY authorization array is not proof of sufficiency: the verifier rejects an existing
-  // authorization whose remaining ceiling is too small or whose expiry cannot cover the lock horizon
-  // (verify.isValid === false). (Re-)authorize the 10x ceiling when there is no authorization, when
-  // the verifier rejected the existing one, or when its ceiling is below the 10x target. Escrow v2's
-  // authorize overwrites in place (keeping current locks), so this repairs an insufficient record
-  // instead of reporting a false success that settlement would reject node-side.
+  // Whether an authorization lets the node's createLock succeed for THIS payment — the same predicate
+  // the lib's verifier and the node apply: a free lock slot remains, the remaining ceiling and the
+  // duration cap cover the request, and the expiry (0 = indefinite) covers now + lock seconds + the
+  // clock-skew buffer. A non-empty authorization array is NOT proof of this.
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const requiredSeconds = BigInt(Math.trunc(Number(minLock)) || 0);
+  const requiredExpiry = nowSeconds + Number(requiredSeconds) + ESCROW_EXPIRY_BUFFER_SECONDS;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const authCovers = (a: any): boolean => {
+    if (!a) return false;
+    const expiry = Number(a.expiryTimestamp ?? a[6] ?? 0);
+    const maxLocked = BigInt((a.maxLockedAmount ?? a[1] ?? 0).toString());
+    const currentLocked = BigInt((a.currentLockedAmount ?? a[2] ?? 0).toString());
+    const maxSeconds = BigInt((a.maxLockSeconds ?? a[3] ?? 0).toString());
+    const maxCounts = BigInt((a.maxLockCounts ?? a[4] ?? 0).toString());
+    const currentLocks = BigInt((a.currentLocks ?? a[5] ?? 0).toString());
+    return (
+      (expiry === 0 || expiry >= requiredExpiry) &&
+      maxLocked - currentLocked >= requiredUnits &&
+      maxSeconds >= requiredSeconds &&
+      currentLocks < maxCounts
+    );
+  };
+
+  // (Re-)authorize the 10x ceiling when there is no authorization, when the existing one does not
+  // cover this payment (insufficient ceiling / too-short expiry — the verify.isValid === false case),
+  // or when its ceiling is below the 10x target. Escrow v2's authorize overwrites in place (keeping
+  // current locks) with an indefinite expiry, so this repairs an insufficient/expired record.
   let auths = Array.from((await escrow.getAuthorizations(token, payer, payee)) ?? []);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const current: any = auths.length > 0 ? auths[0] : undefined;
+  let current: any = auths.length > 0 ? auths[0] : undefined;
   const currentCeiling = current
     ? BigInt((current.maxLockedAmount ?? current[1] ?? 0).toString())
     : 0n;
-  if (!current || verify?.isValid === false || currentCeiling < ceilingUnits) {
+  if (!authCovers(current) || currentCeiling < ceilingUnits) {
     log("Authorizing the node for escrow payment...");
     const authorizeTx = await escrow.authorize(token, payee, ceilingHuman, minLock, "10");
     if (authorizeTx) await authorizeTx.wait();
     auths = Array.from((await escrow.getAuthorizations(token, payer, payee)) ?? []);
+    current = auths.length > 0 ? auths[0] : undefined;
   }
-  if (auths.length === 0) {
+
+  // Final gate: confirm the resulting authorization actually covers the payment. If the authorize was
+  // a silent no-op (e.g. a legacy escrow) or otherwise left an insufficient record, settlement would
+  // fail node-side — so surface the rejection (with the verifier's message when it had one) rather
+  // than returning a false success off a merely non-empty array.
+  if (!authCovers(current)) {
     const detail =
       verify && verify.isValid === false && verify.message ? ` (${verify.message})` : "";
     return {
       ok: false,
-      message: `Escrow authorization for the node is missing after authorize${detail}.`,
+      message: `Escrow authorization does not cover the payment (ceiling or expiry too low) after authorize${detail}.`,
     };
   }
   return { ok: true };

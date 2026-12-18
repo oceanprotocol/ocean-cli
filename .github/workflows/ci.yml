@@ -202,9 +202,6 @@ jobs:
 
   test_system:
     runs-on: ubuntu-latest
-    env:
-      # ocean-node#1601 image; remove after its release
-      NODE_VERSION: pr-1690
     strategy:
       fail-fast: false
       matrix:

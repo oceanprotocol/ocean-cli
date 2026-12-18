@@ -227,6 +227,63 @@ describe("jobSpec", function () {
       expect(msgOf(r, "output")).to.contain("got string");
       expect(formatSpecErrors("/x.json", r.errors)).to.not.contain("TOPSECRET");
     });
+
+    it("22a buckets: object + string forms, mode defaults to ro-less entry", () => {
+      const r = v(
+        validPaid({
+          buckets: [
+            "b1",
+            "b2:rw",
+            { bucketId: "b3" },
+            { bucketId: "b4", mode: "ro" },
+          ],
+        }),
+      );
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.buckets).to.deep.equal([
+        { bucketId: "b1" },
+        { bucketId: "b2", mode: "rw" },
+        { bucketId: "b3" },
+        { bucketId: "b4", mode: "ro" },
+      ]);
+    });
+
+    it("22b buckets empty array is treated as none (undefined)", () => {
+      expect(v(validPaid({ buckets: [] })).value!.buckets).to.equal(undefined);
+    });
+
+    it("22c buckets must be an array", () => {
+      const r = v(validPaid({ buckets: "b1" }));
+      expect(paths(r)).to.include("buckets");
+    });
+
+    it("22d bucket string with a bad mode rejected", () => {
+      const r = v(validPaid({ buckets: ["b1:rx"] }));
+      expect(paths(r)).to.include("buckets[0]");
+      expect(msgOf(r, "buckets[0]")).to.contain("ro");
+    });
+
+    it("22e bucket string with an extra colon rejected", () => {
+      expect(paths(v(validPaid({ buckets: ["b1:rw:oops"] })))).to.include(
+        "buckets[0]",
+      );
+    });
+
+    it("22f bucket object with a bad mode rejected", () => {
+      const r = v(validPaid({ buckets: [{ bucketId: "b1", mode: "rx" }] }));
+      expect(paths(r)).to.include("buckets[0].mode");
+    });
+
+    it("22g bucket object missing bucketId rejected", () => {
+      const r = v(validPaid({ buckets: [{ mode: "rw" }] }));
+      expect(paths(r)).to.include("buckets[0].bucketId");
+    });
+
+    it("22h bucket object with an unknown key rejected", () => {
+      const r = v(validPaid({ buckets: [{ bucketId: "b1", mnt: "x" }] }));
+      expect(paths(r)).to.include("buckets[0].mnt");
+      expect(msgOf(r, "buckets[0].mnt")).to.contain("unknown key");
+    });
   });
 
   describe("validateComputeSpec (free)", () => {
@@ -242,6 +299,15 @@ describe("jobSpec", function () {
       expect(msgOf(r, "paymentToken")).to.contain(
         "not valid for startFreeCompute",
       );
+    });
+    it("24a a free spec may declare buckets", () => {
+      const r = v({
+        datasets: [],
+        algorithm: "did:op:b",
+        buckets: ["b1:rw"],
+      });
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.buckets).to.deep.equal([{ bucketId: "b1", mode: "rw" }]);
     });
   });
 
@@ -299,6 +365,20 @@ describe("jobSpec", function () {
       expect(i.jobDuration).to.equal("900");
       expect(i.res).to.equal("[]");
       expect(i.outputLocation).to.equal(undefined);
+    });
+
+    it("30a buckets pass through to the inputs", () => {
+      const i = toInputs(
+        validPaid({ buckets: ["b1", { bucketId: "b2", mode: "rw" }] }),
+      );
+      expect(i.buckets).to.deep.equal([
+        { bucketId: "b1" },
+        { bucketId: "b2", mode: "rw" },
+      ]);
+    });
+
+    it("30b absent buckets are undefined", () => {
+      expect(toInputs(validPaid()).buckets).to.equal(undefined);
     });
   });
 
@@ -434,6 +514,33 @@ describe("jobSpec", function () {
 
     it("36 cmd must be strings", () => {
       expect(paths(v(base({ cmd: ["a", 1] })))).to.include("cmd[1]");
+    });
+
+    it("35j buckets: string + object forms accepted", () => {
+      const r = v(
+        base({ buckets: ["b1:ro", { bucketId: "b2", mode: "rw" }, "b3"] }),
+      );
+      expect(r.errors).to.deep.equal([]);
+      expect(r.value!.buckets).to.deep.equal([
+        { bucketId: "b1", mode: "ro" },
+        { bucketId: "b2", mode: "rw" },
+        { bucketId: "b3" },
+      ]);
+    });
+
+    it("35k buckets empty array treated as none", () => {
+      expect(v(base({ buckets: [] })).value!.buckets).to.equal(undefined);
+    });
+
+    it("35l bucket with a bad mode rejected", () => {
+      expect(
+        paths(v(base({ buckets: [{ bucketId: "b1", mode: "x" }] }))),
+      ).to.include("buckets[0].mode");
+    });
+
+    it("35m bucket of wrong type rejected", () => {
+      const r = v(base({ buckets: [5] }));
+      expect(paths(r)).to.include("buckets[0]");
     });
 
     it("37 userData and userDataFile together", () => {
@@ -590,6 +697,14 @@ describe("jobSpec", function () {
         base({ metadata: { appType: "template", appId: "t" } }),
       );
       expect(i.metadata).to.deep.equal({ appType: "template", appId: "t" });
+    });
+
+    it("60a maps buckets", () => {
+      const i = toInputs(base({ buckets: ["b1:rw", { bucketId: "b2" }] }));
+      expect(i.buckets).to.deep.equal([
+        { bucketId: "b1", mode: "rw" },
+        { bucketId: "b2" },
+      ]);
     });
 
     it("43 inline additionalDockerFiles", () => {

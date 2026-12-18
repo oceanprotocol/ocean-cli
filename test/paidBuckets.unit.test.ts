@@ -126,6 +126,11 @@ describe("paid persistent-storage buckets (unit)", () => {
   function makeCommands(escrow: { ok: boolean; message?: string } = { ok: true }): Commands {
     // Inject a minimal config so the constructor skips ConfigHelper (no bundled 8996 config offline).
     const c = new Commands(fakeSigner, "8996", {} as any);
+    // signerFor() resolves the payment-chain signer through the RPC registry, which is
+    // empty offline (no RPC env / isolated config) and would throw "No RPC configured for
+    // chain 8996". The paid path only forwards this signer to the injected escrow stub, so
+    // return the fake signer and keep the test chain-free (mirrors the ensureEscrow stub).
+    (c as any).signerFor = async () => fakeSigner;
     (c as any).ensureEscrow = async (_signer: any, quote: any) => {
       escrowCalls.push({ quote });
       return escrow;

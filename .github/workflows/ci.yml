@@ -146,6 +146,11 @@ jobs:
     env:
       # ocean-node#1601 image; remove after its release
       NODE_VERSION: pr-1601
+      # Set to an ocean.js branch name to build that branch from source and
+      # npm-link it in place of the published @oceanprotocol/lib. Leave empty
+      # to use the published package (the three ocean.js steps below are then
+      # skipped).
+      ocean_js_branch: 'feat/paid-persistent-storage-buckets'
     strategy:
       fail-fast: false
       matrix:
@@ -187,9 +192,32 @@ jobs:
         run: |
           bash -x start_ocean.sh --with-typesense 2>&1 > start_ocean.log &
         env:
-          NODE_VERSION: pr-1641
+          NODE_VERSION: pr-1690
       - name: Install dependencies
         run: npm ci
+
+      # The following three steps run only when ocean_js_branch is set, to test
+      # the CLI against a custom ocean.js branch. When it is empty they are
+      # skipped and the published @oceanprotocol/lib (installed by `npm ci`
+      # above) is used.
+      - name: Checkout Ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: 'oceanprotocol/ocean.js'
+          ref: ${{ env.ocean_js_branch }}
+          path: 'ocean.js'
+      - name: Build ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        working-directory: ${{ github.workspace }}/ocean.js
+        run: |
+          npm ci
+          npm run build
+          npm link
+      - name: Link ocean.js into the CLI
+        if: ${{ env.ocean_js_branch != '' }}
+        run: npm link @oceanprotocol/lib
 
       - run: npm run build
       - run: docker image ls

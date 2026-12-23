@@ -5,7 +5,7 @@ import {
   errMsg,
   type OutputFormat,
 } from "./output.js";
-import { Commands } from "./commands.js";
+import { Commands, parseBucketMounts } from "./commands.js";
 import * as admin from "./adminCommands.js";
 import fs from "fs";
 import path from "path";
@@ -321,6 +321,8 @@ const HELP_GROUPS: HelpGroup[] = [
     heading: "Persistent storage (buckets)",
     commands: [
       "createBucket",
+      "listPacks",
+      "payBucket",
       "addFileToBucket",
       "listBuckets",
       "listFilesInBucket",
@@ -2660,6 +2662,12 @@ export async function createCLI() {
       "--subsidyProviders <list>",
       "Subsidy provider contract addresses (comma-separated) to claim against. Omit to use the node's defaults; pass 'none' (or empty) to explicitly claim with no subsidy.",
     )
+    .option(
+      "--bucket <bucketId[:ro|:rw]>",
+      "Mount a persistent-storage bucket into the job at /data/persistentStorage/<bucketId>/ (ro by default). Repeatable; or comma-separate in one value.",
+      collectResource,
+      [],
+    )
     .option("--from-json <path>", FROM_JSON_DESCRIPTION)
     .action(
       async (
@@ -2893,12 +2901,20 @@ export async function createCLI() {
           algoSvcId,
         ];
 
+        // User-mounted persistent-storage buckets (ocean-node #1679). null = a bad spec was
+        // already reported by parseBucketMounts; abort before starting the job. The flag wins
+        // over the JSON file (precedence: named option > JSON file), matching every other field.
+        const cliBuckets = parseBucketMounts(options.bucket);
+        if (cliBuckets === null) return;
+        const buckets = cliBuckets ?? file?.buckets;
+
         // computeStart owns the result (out.result with the job / out.fail on failure).
         const started = await commands.computeStart(
           computeArgs,
           paymentChainId,
           subsidyProviders,
           prefundedUnits,
+          buckets,
         );
         if (started) {
           out.info(chalk.green("Compute job started successfully."));
@@ -2955,6 +2971,12 @@ export async function createCLI() {
     .option(
       "--chainId <chainId>",
       "Chain to sign the free compute request on (defaults to the active chain). A free env does no ordering or payment.",
+    )
+    .option(
+      "--bucket <bucketId[:ro|:rw]>",
+      "Mount a persistent-storage bucket into the job at /data/persistentStorage/<bucketId>/ (ro by default). Repeatable; or comma-separate in one value.",
+      collectResource,
+      [],
     )
     .option("--from-json <path>", FROM_JSON_DESCRIPTION)
     .action(
@@ -3033,15 +3055,14 @@ export async function createCLI() {
           null
         )
           return;
-        await commands.freeComputeStart([
-          null,
-          dsDids,
-          aDid,
-          envId,
-          outputLocation,
-          svcIds,
-          algoSvcId,
-        ]);
+        // Flag wins over the JSON file (precedence: named option > JSON file).
+        const cliBuckets = parseBucketMounts(options.bucket);
+        if (cliBuckets === null) return;
+        const buckets = cliBuckets ?? file?.buckets;
+        await commands.freeComputeStart(
+          [null, dsDids, aDid, envId, outputLocation, svcIds, algoSvcId],
+          buckets,
+        );
       },
     );
 
@@ -3341,6 +3362,7 @@ export async function createCLI() {
         ports: file?.ports,
         cmd: file?.cmd,
         entrypoint: file?.entrypoint,
+        buckets: file?.buckets,
         outputBucketId: inputs.outputBucketId,
         dryRun: options.dryRun === true,
         accept: options.accept ?? file?.accept,
@@ -3519,6 +3541,12 @@ export async function createCLI() {
       "--output-bucket <bucketId>",
       "Persistent-storage bucket mounted at /data/outputs",
     )
+    .option(
+      "--bucket <bucketId[:ro|:rw]>",
+      "Mount a persistent-storage bucket into the service at /data/persistentStorage/<bucketId>/ (ro by default). Repeatable; or comma-separate in one value. Immutable across restartService.",
+      collectResource,
+      [],
+    )
     .option("--from-json <path>", FROM_JSON_DESCRIPTION)
     .action(async (computeEnvId, duration, paymentToken, options, command) => {
       let file: ServiceFileInputs | undefined;
@@ -3650,6 +3678,12 @@ export async function createCLI() {
         subsidyProviders,
         servicePaymentChainId,
       );
+      // User-mounted persistent-storage buckets (ocean-node #1679). null = a bad spec was
+      // already reported; abort before starting the service. The flag wins over the JSON file
+      // (precedence: named option > JSON file), matching every other field.
+      const cliBuckets = parseBucketMounts(options.bucket);
+      if (cliBuckets === null) return;
+      const buckets = cliBuckets ?? file?.buckets;
       await commands.startService({
         envId,
         duration: serviceDuration,
@@ -3674,6 +3708,7 @@ export async function createCLI() {
         timeout: options.timeout ?? file?.timeout,
         subsidyProviders,
         outputBucketId: options.outputBucket ?? file?.outputBucketId,
+        buckets,
       });
     });
 
@@ -4765,16 +4800,78 @@ export async function createCLI() {
   program
     .command("createBucket")
     .description(
-      "Create a new persistent-storage bucket. Pass an access list to gate it; omit for owner-only access (chain inferred from RPC)",
+      "Create a new persistent-storage bucket. Pass an access list to gate reads; omit for owner-only access (chain inferred from RPC). On a paid node pass --chainId/--token/--packId to buy a pack (escrow is funded automatically)",
     )
     .argument(
       "[accessListAddress]",
-      "Access list contract address (0x…); omit for owner-only access",
+      "Read access list contract address (0x…); omit for owner-only access",
     )
-    .action(async (accessListAddress) => {
+    .option("-w, --write <address>", "Read-write access list contract address (0x…)")
+    .option("-c, --chainId <id>", "Payment chain id (paid node; defaults to the RPC chain)")
+    .option("-t, --token <address>", "Payment token address (paid node)")
+    .option("-p, --packId <id>", "Storage pack id to buy (paid node)")
+    .option(
+      "-s, --subsidy <addresses>",
+      "Comma-separated subsidy-provider addresses (optional)",
+    )
+    .option(
+      "--accept [boolean]",
+      "Skip the payment confirmation prompt (paid node)",
+      toBoolean,
+    )
+    .option(
+      "--idempotency-key <uuid>",
+      "Reuse this UUID (= the bucket id) to retry a paid create without double-charging",
+    )
+    .action(async (accessListAddress, options) => {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.createBucket([null, accessListAddress]);
+      await commands.createBucket([null, accessListAddress], {
+        chainId: options.chainId,
+        token: options.token,
+        packId: options.packId,
+        write: options.write,
+        subsidy: options.subsidy,
+        accept: options.accept,
+        idempotencyKey: options.idempotencyKey,
+      });
+    });
+
+  program
+    .command("listPacks")
+    .description("List the paid storage packs a node offers (public; no auth)")
+    .option("-c, --chainId <id>", "Show only packs purchasable on this chain")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.listPacks([null, options.chainId]);
+    });
+
+  program
+    .command("payBucket")
+    .description(
+      "Pay to renew or upgrade a bucket (also finishes a create that returned pendingRecovery). Funds + authorizes escrow automatically",
+    )
+    .argument("<bucketId>", "Bucket id")
+    .requiredOption("-c, --chainId <id>", "Payment chain id")
+    .requiredOption("-t, --token <address>", "Payment token address")
+    .requiredOption("-p, --packId <id>", "Storage pack id to buy")
+    .option(
+      "-s, --subsidy <addresses>",
+      "Comma-separated subsidy-provider addresses (optional)",
+    )
+    .option(
+      "--accept [boolean]",
+      "Skip the payment confirmation prompt",
+      toBoolean,
+    )
+    .action(async (bucketId, options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.payBucket(
+        [null, bucketId, options.chainId, options.token, options.packId, options.subsidy],
+        { accept: options.accept },
+      );
     });
 
   program

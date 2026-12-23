@@ -12,6 +12,16 @@ concurrency:
 permissions:
   contents: read
 
+# Set ocean_js_branch to an ocean.js branch name to build that branch from
+# source and npm-link it in place of the published @oceanprotocol/lib. It
+# applies to every job that compiles or runs the CLI against the lib (build,
+# lint, test_system); pack_smoke is skipped while it is set, because that job
+# verifies the *published* package's global install, which cannot contain an
+# unreleased branch. Leave it empty for normal runs, and empty it again before
+# merging/releasing.
+env:
+  ocean_js_branch: 'feat/paid-persistent-storage-buckets'
+
 jobs:
   build:
     # Compiles on every supported Node major (npm ci + tsc + npm pack + content
@@ -38,6 +48,27 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # Build & link a custom ocean.js branch when ocean_js_branch is set;
+      # skipped (published @oceanprotocol/lib is used) when it is empty.
+      - name: Checkout Ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: 'oceanprotocol/ocean.js'
+          ref: ${{ env.ocean_js_branch }}
+          path: 'ocean.js'
+      - name: Build ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        working-directory: ${{ github.workspace }}/ocean.js
+        run: |
+          npm ci
+          npm run build
+          npm link
+      - name: Link ocean.js into the CLI
+        if: ${{ env.ocean_js_branch != '' }}
+        run: npm link @oceanprotocol/lib
 
       - name: Run build
         run: npm run build
@@ -86,6 +117,27 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Build & link a custom ocean.js branch when ocean_js_branch is set;
+      # skipped (published @oceanprotocol/lib is used) when it is empty.
+      - name: Checkout Ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: 'oceanprotocol/ocean.js'
+          ref: ${{ env.ocean_js_branch }}
+          path: 'ocean.js'
+      - name: Build ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        working-directory: ${{ github.workspace }}/ocean.js
+        run: |
+          npm ci
+          npm run build
+          npm link
+      - name: Link ocean.js into the CLI
+        if: ${{ env.ocean_js_branch != '' }}
+        run: npm link @oceanprotocol/lib
+
       - name: Run lint
         run: npm run lint
 
@@ -95,6 +147,10 @@ jobs:
     # would all fail here. The tarball itself (built and content-checked once
     # in `build`) is platform-independent tsc output, so each matrix cell only
     # installs it globally and runs the bin -- no checkout, npm ci, or build.
+    # Skipped while ocean_js_branch is set: the tarball declares the published
+    # @oceanprotocol/lib as its dependency, so a global install cannot pull in
+    # the unreleased branch and there is nothing meaningful to smoke-test here
+    # until the lib is published.
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
@@ -123,17 +179,20 @@ jobs:
           node-version: ${{ matrix.node }}
 
       - name: Download tarball
+        if: ${{ env.ocean_js_branch == '' }}
         uses: actions/download-artifact@v8
         with:
           name: npm-tarball
 
       - name: Install globally from tarball
+        if: ${{ env.ocean_js_branch == '' }}
         run: |
           TARBALL=$(ls ./*.tgz)
           echo "Installing $TARBALL"
           npm i -g "$TARBALL"
 
       - name: Run bin from a foreign cwd with NO env vars
+        if: ${{ env.ocean_js_branch == '' }}
         working-directory: ${{ runner.temp }}
         run: |
           ocean-cli --version
@@ -143,9 +202,6 @@ jobs:
 
   test_system:
     runs-on: ubuntu-latest
-    env:
-      # ocean-node#1601 image; remove after its release
-      NODE_VERSION: pr-1601
     strategy:
       fail-fast: false
       matrix:
@@ -187,9 +243,32 @@ jobs:
         run: |
           bash -x start_ocean.sh --with-typesense 2>&1 > start_ocean.log &
         env:
-          NODE_VERSION: pr-1641
+          NODE_VERSION: pr-1690
       - name: Install dependencies
         run: npm ci
+
+      # The following three steps run only when ocean_js_branch is set, to test
+      # the CLI against a custom ocean.js branch. When it is empty they are
+      # skipped and the published @oceanprotocol/lib (installed by `npm ci`
+      # above) is used.
+      - name: Checkout Ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: 'oceanprotocol/ocean.js'
+          ref: ${{ env.ocean_js_branch }}
+          path: 'ocean.js'
+      - name: Build ocean-js
+        if: ${{ env.ocean_js_branch != '' }}
+        working-directory: ${{ github.workspace }}/ocean.js
+        run: |
+          npm ci
+          npm run build
+          npm link
+      - name: Link ocean.js into the CLI
+        if: ${{ env.ocean_js_branch != '' }}
+        run: npm link @oceanprotocol/lib
 
       - run: npm run build
       - run: docker image ls

@@ -67,6 +67,7 @@ import {
   ComputeEnvironment,
   ComputeResourceRequest,
   ComputeSearchDimensionResult,
+  BucketMount,
   ServiceJob,
   ServiceJobListed,
   ServicePortRequest,
@@ -90,6 +91,7 @@ import {
 } from "@oceanprotocol/ddo-js";
 import { Signer, ethers, getAddress } from "ethers";
 import { stdin as input, stdout as output } from "node:process";
+import { randomUUID } from "node:crypto";
 import { createInterface } from "readline/promises";
 import { interactiveFlow } from "./interactiveFlow.js";
 import { publishAsset } from "./publishAsset.js";
@@ -137,7 +139,7 @@ import {
   templatePlanData,
 } from "./templateHelpers.js";
 import { formatSpecErrors, validateServiceSpec } from "./jobSpec.js";
-import { escrowContractFor } from "./escrowHelpers.js";
+import { escrowContractFor, ensureStorageEscrow } from "./escrowHelpers.js";
 import {
   serviceMetadataError,
   serviceStartMetadata,
@@ -192,12 +194,49 @@ function formatAmountDiff(total: number, share: string): string {
   return Number((total - Number(share)).toFixed(18)).toString();
 }
 
+/**
+ * Parse `--bucket` specs for user-mounted persistent-storage buckets (ocean-node #1679) into
+ * BucketMount[]. Each spec is `bucketId` or `bucketId:ro` / `bucketId:rw` (default ro), and a
+ * single spec may be comma-separated. Returns undefined when nothing was given, or null (after
+ * calling out.fail) when a spec is malformed, so callers can abort before anything runs.
+ */
+export function parseBucketMounts(
+  specs?: string[],
+): BucketMount[] | undefined | null {
+  if (!specs || !specs.length) return undefined;
+  const flat = specs
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!flat.length) return undefined;
+  const mounts: BucketMount[] = [];
+  for (const spec of flat) {
+    const [bucketId, mode, ...extra] = spec.split(":").map((p) => p.trim());
+    if (!bucketId || extra.length) {
+      out.fail("INVALID_ARGUMENT", `Invalid bucket mount: "${spec}" (use bucketId[:ro|:rw])`);
+      return null;
+    }
+    if (mode !== undefined && mode !== "ro" && mode !== "rw") {
+      out.fail(
+        "INVALID_ARGUMENT",
+        `Invalid bucket mount mode "${mode}" in "${spec}" (use ro or rw)`,
+      );
+      return null;
+    }
+    mounts.push(mode ? { bucketId, mode: mode as "ro" | "rw" } : { bucketId });
+  }
+  return mounts;
+}
+
 export class Commands {
   public signer: Signer;
   public config: Config;
   public oceanNodeUrl: string;
   // optional settings for indexing wait time
   private indexingParams: IndexerWaitParams;
+  // Escrow setup for paid buckets. A field (not a direct call) so unit tests can inject a fake and
+  // exercise the fail-closed / pendingRecovery branches without touching a chain.
+  protected ensureEscrow = ensureStorageEscrow;
 
   constructor(signer: Signer, network: string | number, config?: Config) {
     this.signer = signer;
@@ -1181,6 +1220,9 @@ export class Commands {
     // Pre-funded base units the caller already quoted (and showed the user) with
     // computePrefundedUnits(); quoted here when omitted.
     quotedPrefundedUnits?: bigint,
+    // User-mounted persistent-storage buckets (ocean-node #1679), each bind-mounted at
+    // /data/persistentStorage/<bucketId>/ in the chosen mode (default 'ro').
+    buckets?: BucketMount[],
   ) {
     const resolved = await resolveComputeInputs(
       args[1],
@@ -1807,6 +1849,7 @@ export class Commands {
       // Consumer-selected subsidy providers (ocean.js #2160): tri-state — undefined lets
       // the node use its configured defaults, [] claims with none, a list uses exactly those.
       subsidyProviders,
+      buckets, // user-mounted persistent-storage buckets (ocean-node #1679)
     );
 
     if (computeJobs && computeJobs[0]) {
@@ -1824,7 +1867,11 @@ export class Commands {
     return false;
   }
 
-  public async freeComputeStart(args: string[]) {
+  public async freeComputeStart(
+    args: string[],
+    // User-mounted persistent-storage buckets (ocean-node #1679).
+    buckets?: BucketMount[],
+  ) {
     const resolved = await resolveComputeInputs(
       args[1],
       args[2],
@@ -2013,6 +2060,11 @@ export class Commands {
       null,
       output,
       policiesServer,
+      undefined, // signal
+      undefined, // queueMaxWaitTime
+      undefined, // dockerRegistryAuth
+      undefined, // outputBucketId
+      buckets, // user-mounted persistent-storage buckets (ocean-node #1679)
     );
 
     if (computeJobs && computeJobs[0]) {
@@ -2585,6 +2637,9 @@ export class Commands {
     timeout?: number;
     subsidyProviders?: string[];
     outputBucketId?: string;
+    // User-mounted persistent-storage buckets (ocean-node #1679): bind-mounted at
+    // /data/persistentStorage/<bucketId>/ (ro by default), immutable across restart.
+    buckets?: BucketMount[];
   }): Promise<ServiceJob | undefined> {
     try {
       const { chainId } = await this.signer.provider.getNetwork();
@@ -2912,6 +2967,8 @@ export class Commands {
         // Tri-state consumer-selected subsidy providers (ocean.js #2160 / #2163).
         subsidyProviders: opts.subsidyProviders,
         outputBucketId: opts.outputBucketId,
+        // User-mounted persistent-storage buckets (ocean-node #1679).
+        ...(opts.buckets ? { buckets: opts.buckets } : {}),
         // Owner labels (e.g. the dashboard's appType/appId), stored as-is by the node.
         ...(metadata !== undefined ? { metadata } : {}),
       };
@@ -2990,6 +3047,8 @@ export class Commands {
     cmd?: string[];
     entrypoint?: string[];
     outputBucketId?: string;
+    // User-mounted persistent-storage buckets (ocean-node #1679).
+    buckets?: BucketMount[];
     dryRun?: boolean;
     accept?: boolean;
     wait?: boolean;
@@ -3037,6 +3096,7 @@ export class Commands {
       cmd: opts.cmd,
       entrypoint: opts.entrypoint,
       ports: opts.ports,
+      buckets: opts.buckets,
       resources: JSON.stringify(resolved.resources),
       userDataInline: Object.keys(resolved.userData).length
         ? JSON.stringify(resolved.userData)
@@ -5341,35 +5401,170 @@ export class Commands {
     }
   }
 
-  public async createBucket(args: string[]): Promise<void> {
+  // Create a bucket. On a FREE node pass only the optional read access-list address. On a PAID node
+  // pass --chainId/--token/--packId (opts): the pack is quoted, the user confirms, escrow is
+  // funded+authorized, and the node settles the payment on create. --write adds a read-write member.
+  public async createBucket(
+    args: string[],
+    opts?: {
+      chainId?: string;
+      token?: string;
+      packId?: string;
+      write?: string;
+      subsidy?: string;
+      accept?: boolean;
+      idempotencyKey?: string;
+    },
+  ): Promise<void> {
+    // Set in paid mode so the catch block can print a retry-safe recovery command if create throws
+    // after escrow was funded (the key is the bucketId — re-creating with it will not double-charge).
+    let paidRecovery:
+      | { key: string; chainId: number; token: string; packId: string; subsidy?: string }
+      | undefined;
     try {
       const accessListAddress = args[1];
+      const paid = !!(opts?.packId || opts?.token || opts?.chainId);
+      // Only touch the RPC when we actually need the chain id (free owner-only create must work with a
+      // provider-less signer, as it did before paid mode was added).
+      const needsNetwork = !!accessListAddress || !!opts?.write || paid;
+      const netChainId = needsNetwork
+        ? (await this.signer.provider.getNetwork()).chainId
+        : undefined;
       let accessLists: Array<{ [chainId: string]: string[] }> = [];
+      let writeAccessLists: Array<{ [chainId: string]: string[] }> = [];
 
       if (accessListAddress) {
-        if (!/^0x[a-fA-F0-9]{40}$/.test(accessListAddress)) {
+        if (!this.isAddress(accessListAddress)) {
           out.fail(
             "INVALID_ARGUMENT",
             `Invalid access list address: ${accessListAddress}`,
           );
           return;
         }
-        const { chainId } = await this.signer.provider.getNetwork();
-        accessLists = [{ [String(chainId)]: [accessListAddress] }];
+        accessLists = [{ [String(netChainId)]: [accessListAddress] }];
+      }
+      if (opts?.write) {
+        if (!this.isAddress(opts.write)) {
+          out.fail("INVALID_ARGUMENT", `Invalid write access list address: ${opts.write}`);
+          return;
+        }
+        writeAccessLists = [{ [String(netChainId)]: [opts.write] }];
+      }
+
+      const payload: {
+        accessLists: Array<{ [chainId: string]: string[] }>;
+        writeAccessLists: Array<{ [chainId: string]: string[] }>;
+        chainId?: number;
+        feeToken?: string;
+        packId?: string;
+        subsidyProviders?: string[];
+        idempotencyKey?: string;
+      } = { accessLists, writeAccessLists };
+
+      // Paid mode: triggered by ANY of --packId/--token/--chainId so a partial invocation can't
+      // silently fall through to a free create on a node that charges.
+      if (paid) {
+        if (!opts?.packId || !opts?.token) {
+          out.fail(
+            "INVALID_ARGUMENT",
+            "Paid create needs --packId and --token (and optionally --chainId). Run `listPacks` to see the options.",
+          );
+          return;
+        }
+        if (!this.assertPaidStorageSupported()) return;
+        const chainId = this.parseChainIdOpt(opts.chainId, Number(netChainId));
+        if (chainId === null) return;
+        const token = opts.token;
+        if (!this.isAddress(token)) {
+          out.fail("INVALID_ARGUMENT", `Invalid --token address: ${token}`);
+          return;
+        }
+        const subsidyProviders = this.parseCsvAddresses(opts.subsidy);
+        if (subsidyProviders === null) return;
+        // Idempotency key = the bucketId the node will use. Reuse it across retries so a create that
+        // charged but lost its response does not double-charge. Default to a fresh one; the caller may
+        // pin it with --idempotency-key (required to make a *re-run* safe, since each CLI run is new).
+        let idempotencyKey = opts.idempotencyKey;
+        if (idempotencyKey) {
+          if (!this.isUuidV4(idempotencyKey)) {
+            out.fail(
+              "INVALID_ARGUMENT",
+              `Invalid --idempotency-key (must be a UUIDv4): ${idempotencyKey}`,
+            );
+            return;
+          }
+        } else {
+          idempotencyKey = randomUUID();
+        }
+        out.info(
+          chalk.gray(
+            `Bucket id (idempotency key): ${idempotencyKey} — on a failed/lost create, retry with ` +
+              `--idempotency-key ${idempotencyKey} (or payBucket ${idempotencyKey}) to avoid a double charge.`,
+          ),
+        );
+        const selection = { chainId, feeToken: token, packId: opts.packId, subsidyProviders };
+        // Create preview: no bucketId yet.
+        const quote = await ProviderInstance.initializePersistentStoragePayment(
+          this.oceanNodeUrl,
+          this.signer,
+          selection,
+        );
+        if (!this.quoteMatchesSelection(quote, chainId, token)) return;
+        // Advisory: warn early if the pack is access-gated and this wallet is not a member.
+        await this.preflightPackAccess(selection);
+        if (!(await this.confirmBucketPayment(quote, opts.accept))) return;
+        // A free pack (price 0) moves no funds, so there is no escrow to fund/authorize.
+        if (!this.isFreeQuote(quote)) {
+          // Use the payment-chain signer: this.signer may be on the default chain (e.g. mainnet)
+          // while the escrow contract lives on the pack's chainId (e.g. Sepolia).
+          const paymentSigner = await this.signerFor(chainId);
+          const escrowed = await this.ensureEscrow(paymentSigner, quote, (m) =>
+            out.info(chalk.yellow(m)),
+          );
+          if (!escrowed.ok) {
+            out.fail("INSUFFICIENT_FUNDS", escrowed.message ?? "Escrow setup failed");
+            return;
+          }
+        } else {
+          out.info(chalk.cyan("Free pack — no escrow payment required."));
+        }
+        payload.chainId = chainId;
+        payload.feeToken = token;
+        payload.packId = opts.packId;
+        payload.subsidyProviders = subsidyProviders;
+        payload.idempotencyKey = idempotencyKey;
+        paidRecovery = {
+          key: idempotencyKey,
+          chainId,
+          token,
+          packId: opts.packId,
+          subsidy: opts.subsidy,
+        };
       }
 
       const result = await ProviderInstance.createPersistentStorageBucket(
         this.oceanNodeUrl,
         this.signer,
-        { accessLists },
+        payload,
       );
-      out.result(result, () =>
-        [chalk.green("Bucket created."), util.inspect(result, false, null, true)].join(
-          "\n",
-        ),
-      );
+      this.renderBucketPaymentResult(result, "Bucket created.", {
+        chainId: payload.chainId,
+        token: payload.feeToken,
+        packId: payload.packId,
+        subsidy: opts?.subsidy,
+      });
     } catch (error) {
       out.fail("NODE_ERROR", `Error creating bucket: ${errMsg(error)}`, error);
+      // If this was a paid create, the escrow may already have been charged. Point the user at the
+      // retry-safe recovery path keyed by the same bucket id, so they never re-create blindly.
+      if (paidRecovery) {
+        const s = paidRecovery.subsidy ? ` -s ${paidRecovery.subsidy}` : "";
+        out.warn(
+          `Payment may have been taken. Do NOT re-create blindly. Retry safely with the same id:\n` +
+            `  ocean-cli createBucket -c ${paidRecovery.chainId} -t ${paidRecovery.token} -p ${paidRecovery.packId}${s} --idempotency-key ${paidRecovery.key}\n` +
+            `  or finish it:  ocean-cli payBucket ${paidRecovery.key} -c ${paidRecovery.chainId} -t ${paidRecovery.token} -p ${paidRecovery.packId}${s}`,
+        );
+      }
     }
   }
 
@@ -5667,5 +5862,338 @@ export class Commands {
         }
       }
     }
+  }
+
+  // List the paid storage packs a node offers (public read — no auth). Optional chainId filter.
+  public async listPacks(args: string[]): Promise<void> {
+    try {
+      if (!this.assertPaidStorageSupported()) return;
+      const chainIdArg = args[1];
+      let chainId: number | undefined;
+      if (chainIdArg !== undefined && chainIdArg !== null && chainIdArg !== "") {
+        chainId = Number(chainIdArg);
+        if (!Number.isInteger(chainId) || chainId <= 0) {
+          out.fail(
+            "INVALID_ARGUMENT",
+            `Invalid chainId: ${chainIdArg} (must be a positive integer)`,
+          );
+          return;
+        }
+      }
+      const packs = await ProviderInstance.listPersistentStoragePacks(
+        this.oceanNodeUrl,
+        chainId,
+      );
+      out.result(packs, () =>
+        [chalk.cyan("Storage packs:"), util.inspect(packs, false, null, true)].join(
+          "\n",
+        ),
+      );
+    } catch (error) {
+      out.fail("NODE_ERROR", `Error listing storage packs: ${errMsg(error)}`, error);
+    }
+  }
+
+  // Pay for an existing bucket (renew / upgrade, and the recovery path for a create that returned
+  // pendingRecovery): quote the escrow payment, confirm, fund+authorize escrow, then settle via the
+  // node. args: [_, bucketId, chainId, token, packId, subsidyProvidersCsv?]
+  public async payBucket(args: string[], opts?: { accept?: boolean }): Promise<void> {
+    try {
+      if (!this.assertPaidStorageSupported()) return;
+      const bucketId = args[1];
+      const token = args[3];
+      const packId = args[4];
+      if (!bucketId || !token || !packId) {
+        out.fail("INVALID_ARGUMENT", "bucketId, chainId, token and packId are required");
+        return;
+      }
+      const chainId = this.parseChainIdOpt(args[2]);
+      if (chainId === null) return;
+      if (!this.isAddress(token)) {
+        out.fail("INVALID_ARGUMENT", `Invalid token address: ${token}`);
+        return;
+      }
+      const subsidyProviders = this.parseCsvAddresses(args[5]);
+      if (subsidyProviders === null) return;
+      const selection = { chainId, feeToken: token, packId, subsidyProviders };
+      // Renewal preview: pass the bucketId so the node validates size/validity before charging.
+      const quote = await ProviderInstance.initializePersistentStoragePayment(
+        this.oceanNodeUrl,
+        this.signer,
+        selection,
+        bucketId,
+      );
+      if (!this.quoteMatchesSelection(quote, chainId, token)) return;
+      // Advisory: warn early if the pack is access-gated and this wallet is not a member.
+      await this.preflightPackAccess(selection);
+      if (!(await this.confirmBucketPayment(quote, opts?.accept))) return;
+      // A free pack (price 0) moves no funds, so there is no escrow to fund/authorize.
+      if (!this.isFreeQuote(quote)) {
+        // Use the payment-chain signer: this.signer may be on the default chain (e.g. mainnet)
+        // while the escrow contract lives on the pack's chainId (e.g. Sepolia).
+        const paymentSigner = await this.signerFor(chainId);
+        const escrowed = await this.ensureEscrow(paymentSigner, quote, (m) =>
+          out.info(chalk.yellow(m)),
+        );
+        if (!escrowed.ok) {
+          out.fail("INSUFFICIENT_FUNDS", escrowed.message ?? "Escrow setup failed");
+          return;
+        }
+      } else {
+        out.info(chalk.cyan("Free pack — no escrow payment required."));
+      }
+      const result = await ProviderInstance.payPersistentStorageBucket(
+        this.oceanNodeUrl,
+        this.signer,
+        bucketId,
+        selection,
+      );
+      this.renderBucketPaymentResult(result, "Bucket paid.", {
+        chainId,
+        token,
+        packId,
+        subsidy: args[5],
+      });
+    } catch (error) {
+      out.fail("NODE_ERROR", `Error paying for bucket: ${errMsg(error)}`, error);
+    }
+  }
+
+  // --- paid-bucket helpers ---
+
+  private isAddress(a: string): boolean {
+    return /^0x[a-fA-F0-9]{40}$/.test(a);
+  }
+
+  // A free pack: the node charges nothing (price 0), so no escrow is funded/authorized. Key off the
+  // numeric `cost` (the configured price) with a strict type check, so a malformed quote whose `cost`
+  // is absent/null/"" cannot coerce to 0 and wrongly skip escrow (Number(null)===0). `amount` is
+  // derived from `cost`, so `cost` alone is authoritative.
+  private isFreeQuote(quote: { cost?: number }): boolean {
+    return typeof quote.cost === "number" && quote.cost === 0;
+  }
+
+  // Advisory, best-effort preflight for an access-gated pack: warn (never block) when the chosen pack
+  // restricts purchase to an on-chain access list and this wallet does not appear to hold a token in
+  // any of its contracts. The node is authoritative and rejects a non-member with HTTP 403; this just
+  // saves a wasted quote/confirm (and, for a paid pack, an escrow lock). Any lookup error is ignored.
+  private async preflightPackAccess(selection: {
+    chainId: number;
+    feeToken: string;
+    packId: string;
+  }): Promise<void> {
+    try {
+      const catalogue = await ProviderInstance.listPersistentStoragePacks(
+        this.oceanNodeUrl,
+        selection.chainId,
+      );
+      const pack = (catalogue?.packs ?? []).find((p: { id: string; feeToken: string }) => {
+        try {
+          return (
+            p.id === selection.packId &&
+            getAddress(p.feeToken) === getAddress(selection.feeToken)
+          );
+        } catch {
+          return false;
+        }
+      }) as { accessList?: Array<{ [chainId: string]: string[] }> } | undefined;
+      const lists = pack?.accessList;
+      if (!lists || lists.length === 0) return; // public pack — nothing to check
+      const me = getAddress(await this.signer.getAddress());
+      let checked = false; // did any lookup return a definitive (non-erroring) answer?
+      for (const map of lists) {
+        for (const [chainIdStr, addresses] of Object.entries(map ?? {})) {
+          for (const addr of addresses ?? []) {
+            if (!this.isAddress(addr)) continue;
+            try {
+              const al = new AccessListContract(addr, this.signer, Number(chainIdStr));
+              const bal = Number(await al.balance(me));
+              checked = true;
+              if (bal > 0) return; // member — all good
+            } catch {
+              // a contract on another chain / RPC blip is inconclusive: keep trying the others
+            }
+          }
+        }
+      }
+      // Only warn when at least one lookup was conclusive and said "not a member". If every lookup
+      // errored (RPC down / wrong chain), stay silent rather than falsely claim non-membership.
+      if (checked) {
+        out.warn(
+          `Pack "${selection.packId}" is restricted to an access list and ${me} does not appear to be ` +
+            `a member — the node will likely reject the purchase (403). Advisory only; proceeding.`,
+        );
+      }
+    } catch {
+      // best-effort: a preflight failure must never block the real (node-authoritative) flow
+    }
+  }
+
+  // Matches the node's bucketId rule (UUIDv4) — the idempotency key becomes the bucketId.
+  private isUuidV4(v: string): boolean {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
+  }
+
+  // Fail with a clear message (not an opaque TypeError) when the linked/installed @oceanprotocol/lib
+  // predates paid-storage support (e.g. an npm-link that was not rebuilt, or the still-pinned 11.0.0).
+  private assertPaidStorageSupported(): boolean {
+    const p = ProviderInstance as unknown as Record<string, unknown>;
+    const ok =
+      typeof p.listPersistentStoragePacks === "function" &&
+      typeof p.initializePersistentStoragePayment === "function" &&
+      typeof p.payPersistentStorageBucket === "function";
+    if (!ok) {
+      out.fail(
+        "NODE_ERROR",
+        "This build of @oceanprotocol/lib does not support paid storage buckets. Rebuild ocean.js (npm link) or upgrade the dependency.",
+      );
+      return false;
+    }
+    return true;
+  }
+
+  // Validate a required chainId option → positive integer (NaN/empty/"0"/"1.5"/"0x1" rejected, with
+  // out.fail already emitted). A `fallback` lets createBucket default to the signer's network chain.
+  private parseChainIdOpt(raw: string | undefined, fallback?: number): number | null {
+    if (raw === undefined || raw === null || raw === "") {
+      if (fallback !== undefined) return fallback;
+      out.fail("INVALID_ARGUMENT", "chainId is required");
+      return null;
+    }
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n <= 0) {
+      out.fail(
+        "INVALID_ARGUMENT",
+        `Invalid chainId: ${raw} (must be a positive integer)`,
+      );
+      return null;
+    }
+    return n;
+  }
+
+  // Split a comma-separated address list, validating each entry. Returns undefined when empty, or
+  // null (with out.fail already emitted) when any entry is not a 0x address.
+  private parseCsvAddresses(csv?: string): string[] | undefined | null {
+    if (!csv) return undefined;
+    const list = csv
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!list.length) return undefined;
+    const bad = list.find((a) => !this.isAddress(a));
+    if (bad) {
+      out.fail("INVALID_ARGUMENT", `Invalid subsidy-provider address: ${bad}`);
+      return null;
+    }
+    return list;
+  }
+
+  // Guard against a node that quotes a different token or chain than the user asked for (the quote
+  // drives the on-chain deposit/authorize). Case-insensitive on the token.
+  private quoteMatchesSelection(
+    quote: { chainId: number; token: string },
+    chainId: number,
+    token: string,
+  ): boolean {
+    if (Number(quote.chainId) !== chainId) {
+      out.fail(
+        "NODE_ERROR",
+        `Node quoted chainId ${quote.chainId} but ${chainId} was requested — aborting.`,
+      );
+      return false;
+    }
+    try {
+      if (getAddress(quote.token) !== getAddress(token)) {
+        out.fail(
+          "NODE_ERROR",
+          `Node quoted token ${quote.token} but ${token} was requested — aborting.`,
+        );
+        return false;
+      }
+    } catch {
+      out.fail("NODE_ERROR", `Node returned an invalid token in the quote: ${quote.token}`);
+      return false;
+    }
+    return true;
+  }
+
+  // Confirm a pack purchase before any funds move. Honors --accept; refuses (rather than silently
+  // proceeding) in non-TTY / JSON mode unless --accept is set. REPL-safe.
+  private async confirmBucketPayment(
+    quote: {
+      packId: string;
+      sizeGB: number;
+      durationDays: number;
+      cost: number;
+      amount: string;
+      token: string;
+    },
+    accept?: boolean,
+  ): Promise<boolean> {
+    const free = this.isFreeQuote(quote);
+    out.info(
+      chalk.yellow(
+        `\n--- Storage payment ---\n` +
+          `  pack: ${quote.packId} (${quote.sizeGB}GB for ${quote.durationDays} days)\n` +
+          (free
+            ? `  you pay: FREE (no escrow payment)`
+            : `  you pay: ${quote.amount} (token ${quote.token})`),
+      ),
+    );
+    if (accept) {
+      out.info(chalk.cyan("Auto-confirm enabled with --accept."));
+      return true;
+    }
+    if (!process.stdin.isTTY || out.isJson()) {
+      out.fail(
+        "CONFIRMATION_REQUIRED",
+        'Cannot prompt for confirmation (non-TTY or JSON output). Use "--accept true" to skip.',
+      );
+      return false;
+    }
+    const rl = createInterface({ input, output });
+    const confirmation = await rl.question(
+      free
+        ? `\nProceed with this FREE pack? (y/n): `
+        : `\nProceed and pay ${quote.amount} (token ${quote.token})? (y/n): `,
+    );
+    rl.close();
+    const answer = confirmation.trim().toLowerCase();
+    if (answer !== "y" && answer !== "yes") {
+      out.fail("CANCELLED", "Bucket payment canceled by user.");
+      return false;
+    }
+    return true;
+  }
+
+  // Shared result rendering for create/pay. On pendingRecovery (escrow charged but validity not
+  // finalized) it prints a copy-pasteable `payBucket` recovery command and warns against re-creating.
+  private renderBucketPaymentResult(
+    result: { bucketId?: string; pendingRecovery?: boolean },
+    successLabel: string,
+    recovery?: {
+      chainId?: number;
+      token?: string;
+      packId?: string;
+      subsidy?: string;
+    },
+  ): void {
+    if (result && result.pendingRecovery) {
+      const subsidyFlag = recovery?.subsidy ? ` -s ${recovery.subsidy}` : "";
+      const hint = `ocean-cli payBucket ${result.bucketId} -c ${recovery?.chainId} -t ${recovery?.token} -p ${recovery?.packId}${subsidyFlag}`;
+      out.result(result, () =>
+        [
+          chalk.yellow(
+            `Bucket ${result.bucketId} was charged but its validity could not be finalized.`,
+          ),
+          chalk.yellow(`Do NOT re-create it (that double-charges) — finish it with:\n  ${hint}`),
+          util.inspect(result, false, null, true),
+        ].join("\n"),
+      );
+      return;
+    }
+    out.result(result, () =>
+      [chalk.green(successLabel), util.inspect(result, false, null, true)].join("\n"),
+    );
   }
 }

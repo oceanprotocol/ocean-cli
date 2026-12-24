@@ -3,6 +3,7 @@ import path from "path";
 import util from "util";
 import { pipeline } from "stream/promises";
 import { out, errMsg } from "./output.js";
+import { clean } from "./renderers/format.js";
 import { renderComputeEnvironments } from "./renderers/compute.js";
 import { renderDDO, renderComputeJobs } from "./renderers/asset.js";
 import {
@@ -48,6 +49,16 @@ import {
   Datatoken,
   ProviderInstance,
   ProviderInitialize,
+  isP2pUri,
+  OceanNode,
+  IndexingProviderMatch,
+  AssetsQuery,
+  OrdersQuery,
+  TagsQuery,
+  OwnersQuery,
+  StatsQuery,
+  EscrowEventsQuery,
+  AccessListsQuery,
   amountToUnits,
   getHash,
   orderAsset,
@@ -153,6 +164,18 @@ import {
   printRows,
   printDimensionDiagnostics,
 } from "./searchResourcesHelpers.js";
+import {
+  pickBestIndexingProvider,
+  bestDialAddress,
+  renderIndexingProviders,
+  renderAssetsResult,
+  renderOrdersResult,
+  renderTagsResult,
+  renderOwnersResult,
+  renderStatsResult,
+  renderEscrowEventsResult,
+  renderAccessListsResult,
+} from "./indexingQueryHelpers.js";
 
 const UPLOAD_TIMEOUT_MS = 30 * 60_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
@@ -162,6 +185,11 @@ const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 // long each tier takes. 60s matches the lib's per-query DHT timeout default; overridable via
 // SEARCH_TIMEOUT_MS.
 const SEARCH_TIMEOUT_MS = 60_000;
+
+// Upper bound for a single data query (queryAssets/Orders/Tags/Owners) against a node. Over
+// HTTP this is a plain request; over P2P it may first dial the peer. Overridable via
+// QUERY_TIMEOUT_MS.
+const QUERY_TIMEOUT_MS = 60_000;
 
 // A node log endpoint streams in follow mode: it stays open for as long as the
 // container lives, so reading it to the end never returns. Left unbounded, undici
@@ -2279,6 +2307,268 @@ export class Commands {
     // Human mode prints the table; JSON mode carries the matched rows in the envelope.
     if (!out.isJson()) printRows(rows, params);
     out.result({ providers: rows });
+  }
+
+  // ---------------------------------------------------------------------------
+  // DHT indexing discovery + data queries (ocean.js findIndexingProviders / queryItem).
+  //
+  // searchIndexingNodes finds nodes that index a given chain; the query* commands run a
+  // typed query against a node. When no node has been selected with `setNode`, the query
+  // commands auto-discover one that indexes the relevant chain and use it for that call.
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Await the P2P transport, bounded by `signal`. ensureP2PReady() alone awaits the libp2p-start
+   * promise with no timeout, so a hung startup would block a discovery/query command past its
+   * deadline; race the wait against the abort so the search timeout bounds the whole operation.
+   */
+  private async ensureP2PReadyWithin(signal: AbortSignal): Promise<void> {
+    await Promise.race([
+      ensureP2PReady(),
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
+    ]);
+  }
+
+  /** Search the DHT for nodes that actively index `chainId`, confirmed via live status. */
+  public async searchIndexingNodes(chainId: number) {
+    out.info(
+      chalk.cyan(
+        `Searching the network for nodes indexing chain ${chainId}. This is a DHT lookup ` +
+          `and can take up to ~1 minute — please wait, do not type until results appear.`,
+      ),
+    );
+    const timeout = Number(process.env.SEARCH_TIMEOUT_MS) || SEARCH_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeout);
+    const heartbeat = setInterval(() => {
+      if (!out.isJson()) process.stdout.write(chalk.gray("."));
+    }, 3000);
+    try {
+      // Bound the P2P-ready wait by the same deadline as the lookup, and keep it inside the try
+      // so a timeout (or a disabled transport) reaches the handler instead of hanging/escaping.
+      await this.ensureP2PReadyWithin(signal);
+      const result = await ProviderInstance.findIndexingProviders({
+        chainId,
+        signal,
+      });
+      clearInterval(heartbeat);
+      if (!out.isJson()) process.stdout.write("\n");
+      // Serialize the P2P node handles to plain, JSON-friendly values (peer id + string
+      // multiaddrs) so the envelope and the human renderer agree.
+      const providers = result.providers.map((m) => ({
+        nodeId: m.node.nodeId,
+        multiaddrs: (m.node.multiaddress ?? []).map((a) => a.toString()),
+        block: m.indexer.block,
+        network: m.indexer.network,
+        chainId: m.indexer.chainId,
+      }));
+      out.result(
+        {
+          chainId,
+          providers,
+          providerIds: result.providerIds,
+          partial: result.partial ?? false,
+          ...(result.error ? { error: result.error } : {}),
+        },
+        () => renderIndexingProviders(chainId, result),
+      );
+    } catch (error: any) {
+      clearInterval(heartbeat);
+      if (!out.isJson()) process.stdout.write("\n");
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+      out.fail(
+        "NODE_ERROR",
+        timedOut
+          ? `Indexing-node search for chain ${chainId} timed out after ${timeout / 1000}s ` +
+              `(no node answered the DHT lookup).`
+          : `Indexing-node search for chain ${chainId} failed: ${clean(error?.message ?? error)}`,
+        error,
+      );
+    }
+  }
+
+  /**
+   * The node a query runs against: the one `setNode` selected, or — when none is set — a
+   * node auto-discovered on the DHT that indexes `discoveryChainId`. Ensures the P2P
+   * transport is ready whenever the resolved node is a P2P peer.
+   */
+  private async resolveQueryNode(discoveryChainId: number): Promise<OceanNode> {
+    const current = getCurrentNodeUrl();
+    if (current) {
+      // Bound the P2P-ready wait for an already-selected P2P node too: the per-query timeout
+      // only starts after resolveQueryNode returns, so an unbounded wait here could hang any of
+      // the seven query commands indefinitely despite QUERY_TIMEOUT_MS.
+      if (isP2pUri(current)) {
+        const queryTimeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+        await this.ensureP2PReadyWithin(AbortSignal.timeout(queryTimeout));
+      }
+      return current;
+    }
+    // No node selected — find one that indexes the chain and use it for this call.
+    out.info(
+      chalk.yellow(
+        `No Ocean Node selected; searching the DHT for a node that indexes chain ` +
+          `${discoveryChainId} to run this query against…`,
+      ),
+    );
+    const timeout = Number(process.env.SEARCH_TIMEOUT_MS) || SEARCH_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeout);
+    // Bound the P2P-ready wait by the discovery deadline (see ensureP2PReadyWithin); a timeout
+    // propagates to the calling query method rather than hanging the command.
+    await this.ensureP2PReadyWithin(signal);
+    const found = await ProviderInstance.findIndexingProviders({
+      chainId: discoveryChainId,
+      signal,
+    });
+    if (found.providers.length === 0) {
+      // findIndexingProviders resolves (does not throw) with an empty `providers` in two very
+      // different cases. A *completed* walk with no confirmed node means nothing indexes the
+      // chain. A *partial* walk (ended early or the signal aborted) may simply not have
+      // confirmed nodes that do index it — `found.partial`/`found.error` flag that. Report the
+      // interruption instead of claiming no node indexes the chain.
+      if (found.partial) {
+        throw new Error(
+          `Discovery for chain ${discoveryChainId} was interrupted before any indexing node ` +
+            `could be confirmed${found.error ? `: ${clean(found.error)}` : ""}. ` +
+            `${found.providerIds.length} peer(s) announced the chain but none were confirmed in ` +
+            `time — this is a lookup failure, not proof that no node indexes it. Retry (raise ` +
+            `SEARCH_TIMEOUT_MS if it recurs), run 'searchIndexingNodes --chain ${discoveryChainId}', ` +
+            `or select a node explicitly with 'setNode <nodeUrl>'.`,
+        );
+      }
+      throw new Error(
+        `No node is indexing chain ${discoveryChainId}, so no node could be auto-selected ` +
+          `for this query. Select one explicitly with 'setNode <nodeUrl>', run ` +
+          `'searchIndexingNodes --chain <id>' to find one, or query a different chain.`,
+      );
+    }
+    // Best = the confirmed node reporting the highest last-indexed block on the chain (the
+    // most up-to-date index), not merely the first the DHT returned.
+    const bestMatch = pickBestIndexingProvider(found.providers) as IndexingProviderMatch;
+    const picked = bestMatch.node;
+    const dialAddr = bestDialAddress(picked.nodeId, picked.multiaddress);
+    // nodeId, block and the dial address are self-reported by an untrusted DHT peer; clean()
+    // them before printing so a crafted field can't inject ANSI control sequences (the same
+    // values are clean()'d in renderIndexingProviders — keep both paths consistent).
+    out.info(
+      chalk.green(
+        `Auto-selected node ${clean(picked.nodeId)} — the most up-to-date of ` +
+          `${found.providers.length} node(s) indexing chain ${discoveryChainId} ` +
+          `(last-indexed block ${clean(bestMatch.indexer.block)}). ` +
+          `Run 'setNode ${clean(dialAddr)}' to keep using it.`,
+      ),
+    );
+    // NodeP2P carries the multiaddrs, so the query dial does not need a fresh DHT lookup.
+    return picked;
+  }
+
+  /**
+   * Run a node query thunk, cleaning any node-authored error message before it propagates.
+   * A malicious or buggy node can answer an HTTP error whose plain-text body is preserved as
+   * the thrown error's `message` (OceanNodeProviderError); index.ts prints that message via
+   * out.fail() without clean(), so a crafted body could inject ANSI/control sequences into the
+   * terminal. Strip the controls here and keep the original error as `cause` for DEBUG stacks.
+   * Note: the request is built (and validated) by the caller before this runs, so a validation
+   * error never reaches here.
+   *
+   * The node-error classifier (`codeForError` in index.ts) keys on `httpStatus` to map a
+   * rejection to NODE_ERROR; it does not inspect `cause`, so copy that field onto the cleaned
+   * error — otherwise a wrapped node HTTP error would downgrade to UNKNOWN in the JSON envelope.
+   */
+  private async runNodeQuery<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error: any) {
+      const cleaned = new Error(clean(error?.message ?? String(error)), { cause: error });
+      if (typeof error?.httpStatus === "number") {
+        (cleaned as { httpStatus?: number }).httpStatus = error.httpStatus;
+      }
+      throw cleaned;
+    }
+  }
+
+  /** Query assets (DDOs) on a node; auto-selects an indexing node when none is set. */
+  public async queryAssets(request: AssetsQuery, fallbackChainId: number) {
+    const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
+    const node = await this.resolveQueryNode(discoveryChain);
+    const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryAssets(node, request, AbortSignal.timeout(timeout)),
+    );
+    out.result(result, (r) => renderAssetsResult(r));
+  }
+
+  /** Query orders on a node; auto-selects an indexing node when none is set. */
+  public async queryOrders(request: OrdersQuery, fallbackChainId: number) {
+    const node = await this.resolveQueryNode(fallbackChainId);
+    const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryOrders(node, request, AbortSignal.timeout(timeout)),
+    );
+    out.result(result, (r) => renderOrdersResult(r));
+  }
+
+  /** Query the top tags on a node; auto-selects an indexing node when none is set. */
+  public async queryTags(request: TagsQuery, fallbackChainId: number) {
+    const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
+    const node = await this.resolveQueryNode(discoveryChain);
+    const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryTags(node, request, AbortSignal.timeout(timeout)),
+    );
+    out.result(result, (r) => renderTagsResult(r));
+  }
+
+  /** Query the top owners/publishers on a node; auto-selects an indexing node when none is set. */
+  public async queryOwners(request: OwnersQuery, fallbackChainId: number) {
+    const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
+    const node = await this.resolveQueryNode(discoveryChain);
+    const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryOwners(node, request, AbortSignal.timeout(timeout)),
+    );
+    out.result(result, (r) => renderOwnersResult(r));
+  }
+
+  /** Query per-chain stats on a node; auto-selects an indexing node when none is set. */
+  public async queryStats(request: StatsQuery, fallbackChainId: number) {
+    const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
+    const node = await this.resolveQueryNode(discoveryChain);
+    const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryStats(node, request, AbortSignal.timeout(timeout)),
+    );
+    out.result(result, (r) => renderStatsResult(r));
+  }
+
+  /** Query escrow events on a node; auto-selects an indexing node when none is set. */
+  public async queryEscrowEvents(
+    request: EscrowEventsQuery,
+    fallbackChainId: number,
+  ) {
+    const discoveryChain = request.filter?.chainId ?? fallbackChainId;
+    const node = await this.resolveQueryNode(discoveryChain);
+    const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryEscrowEvents(node, request, AbortSignal.timeout(timeout)),
+    );
+    out.result(result, (r) => renderEscrowEventsResult(r));
+  }
+
+  /** Query access-list contracts on a node; auto-selects an indexing node when none is set. */
+  public async queryAccessLists(
+    request: AccessListsQuery,
+    fallbackChainId: number,
+  ) {
+    const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
+    const node = await this.resolveQueryNode(discoveryChain);
+    const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryAccessLists(node, request, AbortSignal.timeout(timeout)),
+    );
+    out.result(result, (r) => renderAccessListsResult(r));
   }
 
   public async computeStreamableLogs(args: string[]) {

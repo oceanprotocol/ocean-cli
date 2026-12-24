@@ -261,6 +261,28 @@ ocean-cli startCompute --accept true -- '["did:op:dataset",{"fileObject":{"type"
 
 **Finding a node.** `searchComputeResources` is a P2P/DHT search (needs libp2p, so not with `DISABLE_P2P=true`; works before `setNode`). Run it with no filters for an interactive wizard, or script it with flags: `--cpu --ram --disk --gpu --gpu-model --resource name:amount (repeatable) --free|--paid|--both --chain <ids> --token <addrs> --max-price --duration --order-by price|freeCapacity|resources|leastBusy`. `--chain` and `--token` take comma-separated lists; a paid env pricing on several requested chains is listed once per chain. Each match starts with a ready-to-run `setNodeEnv <node>|<env>` line. Environments that fall short of the request are filtered out, with a note on how many.
 
+### Discover indexing nodes & query data
+
+Find nodes that index a given chain over the DHT, then query any of them for assets, orders, tags, or publishers.
+
+```bash
+ocean-cli searchIndexingNodes --chain 8453          # alias findIndexingNodes; prints nodes that index chain 8453
+ocean-cli setNode 16Uiu2…                            # select one of the printed nodes
+ocean-cli queryAssets --text ocean --type dataset --chain 8453 --size 20   # alias findAssets
+ocean-cli queryOrders --consumer 0xabc… --size 10    # alias findOrders; needs --consumer OR --payer
+ocean-cli queryTags --chain 8453 --by orders         # alias findTags
+ocean-cli queryOwners --chain 8453 --by assets       # alias findOwners
+ocean-cli queryStats --chain 8453                     # alias findStats; asset/order counts per chain
+ocean-cli queryEscrowEvents --chain 8453 --event-type Lock --size 10   # alias findEscrowEvents
+ocean-cli queryAccessLists --chain 8453 --wallet 0xabc…               # alias findAccessLists
+```
+
+**Discovery.** `searchIndexingNodes` is a P2P/DHT search (needs libp2p; works before `setNode`). It computes the content id for `{"indexing":{"chainId":<id>}}`, asks the DHT who advertises it, and **confirms each announcer against its live detailed status** (an announcement alone can be stale) before listing it. `--chain` defaults to the active chain and accepts any positive chain id — you do **not** need an RPC configured for that chain (the whole point is discovering who indexes a chain you may not run). Like `searchComputeResources`, it does still need an active chain configured (a signer is initialized at startup) — so it is not usable on a wholly unconfigured install. That **active** chain must be one ocean.js has a contract config for (a chain it bundles, or one you point `ADDRESS_FILE` at); the constructor rejects an unsupported active chain even though discovery never uses its contracts. The chain you **search** (`--chain`) can be any other. It only prints: each confirmed node shows its last-indexed block and a ready-to-paste `setNode <peerId>` line; a partial result (DHT walk cut short) is flagged.
+
+**Queries.** The `query*` commands run a typed query item against the selected node (`POST /api/query/{item}` over HTTP, one P2P command each) and print `{ results, totalResults }`. If no node is selected they auto-discover one that indexes the relevant chain for that single call (and tell you the `setNode` line to keep it). Pagination varies by command: `queryAssets`, `queryOrders`, `queryEscrowEvents`, and `queryAccessLists` take both `--page` and `--size`; `queryTags` and `queryOwners` take `--size` only (it caps how many are returned); `queryStats` takes neither. Every `query*` command takes a `--query <json>` escape hatch that passes the full typed request verbatim (convenience flags are then ignored). Override the per-request timeout with `QUERY_TIMEOUT_MS` (default 60 s), and the DHT search timeout with `SEARCH_TIMEOUT_MS`.
+
+These commands use `ProviderInstance.findIndexingProviders` from ocean.js [PR #2246](https://github.com/oceanprotocol/ocean.js/pull/2246), released in `@oceanprotocol/lib@11.2.0`.
+
 ### Services on demand
 
 An on-demand service is a long-running container that stays up until it expires, is stopped, or is extended, reachable at `http://<nodeHost>:<hostPort>`. Escrow must be funded and authorized first.
@@ -620,6 +642,14 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `startFreeCompute` | | `[datasets] [algo] [env] [output] [serviceIds] [algoServiceId]` | `-d, --datasets`, `-a, --algo`, `-e, --env`, `-o, --output`, `-s, --services`, `-x, --algo-service`, `--chainId`, `--from-json` |
 | `getComputeEnvironments` | `getC2DEnvs` | `[node]` | `-n, --node` |
 | `searchComputeResources` | `findComputeNodes` | | `--cpu --ram --disk --gpu --gpu-model --resource --free --paid --both --chain --token --max-price --duration --order-by` |
+| `searchIndexingNodes` | `findIndexingNodes` | | `--chain` |
+| `queryAssets` | `findAssets` | | `--chain --text --owner --type --tag --sort --sort-order --page --size --query` |
+| `queryOrders` | `findOrders` | | `--consumer --payer --did --datatoken --page --size --query` |
+| `queryTags` | `findTags` | | `--chain --owner --type --by --size --query` |
+| `queryOwners` | `findOwners` | | `--chain --type --by --size --query` |
+| `queryStats` | `findStats` | | `--chain --owner --type --query` |
+| `queryEscrowEvents` | `findEscrowEvents` | | `--chain --event-type --payer --payee --token --provider --contract --job-id --tx-id --reclaimable --sort-order --page --size --query` |
+| `queryAccessLists` | `findAccessLists` | | `--chain --wallet --contract --page --size --query` |
 | `computeStreamableLogs` | | `[jobId]` | `-j, --job` |
 | `stopCompute` | | `[jobId]` | `-j, --job` |
 | `getJobStatus` | | `[jobId]` | `-j, --job` |

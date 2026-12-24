@@ -118,6 +118,17 @@ const NODE_FREE_COMMANDS = new Set([
   // A network-wide DHT search — a natural way to *find* a node to select, so it must work
   // before `setNode` picks one.
   "searchComputeResources",
+  // Indexing-node discovery is also a network-wide DHT search, used to find a node to select.
+  "searchIndexingNodes",
+  // The query commands auto-select an indexing node via the DHT when none is set, so they must
+  // run before `setNode` too — their own node resolution handles the "no node" case.
+  "queryAssets",
+  "queryOrders",
+  "queryTags",
+  "queryOwners",
+  "queryStats",
+  "queryEscrowEvents",
+  "queryAccessLists",
   // Chain/RPC management is independent of the node and must work before one is chosen.
   "addChain",
   "removeChain",
@@ -222,6 +233,19 @@ const HELP_GROUPS: HelpGroup[] = [
   {
     heading: "Discover compute providers",
     commands: ["searchComputeResources", "getComputeEnvironments"],
+  },
+  {
+    heading: "Discover indexing nodes & query data",
+    commands: [
+      "searchIndexingNodes",
+      "queryAssets",
+      "queryOrders",
+      "queryTags",
+      "queryOwners",
+      "queryStats",
+      "queryEscrowEvents",
+      "queryAccessLists",
+    ],
   },
   {
     heading: "Chains & RPC",
@@ -684,6 +708,17 @@ function collectResource(value: string, previous: string[]): string[] {
 // later blow up on `.split(...)` or be forwarded as a bogus output location).
 function optStr(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+// A chain id for a network-wide DHT search: any positive integer, NOT restricted to the
+// locally-configured chains (the whole point is to discover who indexes a chain you may not
+// have an RPC for). Distinct from resolveChainId, which requires a configured chain.
+function parsePositiveChainId(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`Invalid --chain "${raw}": must be a positive integer.`);
+  }
+  return n;
 }
 
 // Run the interactive resource-search wizard, but only when we have a TTY — a wizard with
@@ -4912,6 +4947,183 @@ export async function createCLI() {
         ? buildParamsFromFlags(flags, chainId)
         : await runResourceWizard(chainId);
       await commands.searchComputeResources(params);
+    });
+
+  // ---------------------------------------------------------------------------
+  // DHT indexing discovery + data queries
+  // ---------------------------------------------------------------------------
+
+  program
+    .command("searchIndexingNodes")
+    .alias("findIndexingNodes")
+    .description(
+      "Search the network (DHT) for nodes that actively index a given chain. Each match is " +
+        "confirmed against the node's live status, and prints a ready-to-paste `setNode` line.",
+    )
+    .option(
+      "--chain <chainId>",
+      "Chain id to find indexing nodes for (defaults to the active/default chain)",
+    )
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      const searchChain =
+        options.chain !== undefined ? parsePositiveChainId(options.chain) : chainId;
+      await commands.searchIndexingNodes(searchChain);
+    });
+
+  program
+    .command("queryAssets")
+    .alias("findAssets")
+    .description(
+      "Query assets (DDOs) on the selected node. With no node set, auto-selects a node that " +
+        "indexes the chain. Use --query <json> for the full request, or the convenience flags.",
+    )
+    .option("--chain <chainIds>", "Filter by chain id(s), comma-separated")
+    .option("--text <text>", "Free-text search")
+    .option("--owner <addresses>", "Filter by owner address(es), comma-separated")
+    .option("--type <types>", "Filter by asset type(s): dataset | algorithm")
+    .option("--tag <tags>", "Filter by tag(s), comma-separated")
+    .option(
+      "--sort <by>",
+      "Sort by: created | orders | price | tokenSymbol | relevance",
+    )
+    .option("--sort-order <order>", "Sort order: asc | desc")
+    .option("--page <n>", "Result page (1-based)")
+    .option("--size <n>", "Results per page")
+    .option("--query <json>", "Raw AssetsQuery JSON (overrides the convenience flags)")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.queryAssets(options, chainId);
+    });
+
+  program
+    .command("queryOrders")
+    .alias("findOrders")
+    .description(
+      "Query orders on the selected node (auto-selects an indexing node when none is set). " +
+        "Needs an account: --consumer or --payer (or --query <json>).",
+    )
+    .option("--consumer <address>", "Orders consumed by this account")
+    .option("--payer <address>", "Orders paid for by this account")
+    .option("--did <dids>", "Restrict to these asset DID(s), comma-separated")
+    .option(
+      "--datatoken <addresses>",
+      "Restrict to these datatoken address(es), comma-separated",
+    )
+    .option("--page <n>", "Result page (1-based)")
+    .option("--size <n>", "Results per page")
+    .option("--query <json>", "Raw OrdersQuery JSON (overrides the convenience flags)")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.queryOrders(options, chainId);
+    });
+
+  program
+    .command("queryTags")
+    .alias("findTags")
+    .description(
+      "Query the top tags on the selected node (auto-selects an indexing node when none is set).",
+    )
+    .option("--chain <chainIds>", "Filter by chain id(s), comma-separated")
+    .option("--owner <addresses>", "Filter by owner address(es), comma-separated")
+    .option("--type <types>", "Filter by asset type(s): dataset | algorithm")
+    .option("--by <key>", "Rank tags by: assets | orders")
+    .option("--size <n>", "Number of tags to return")
+    .option("--query <json>", "Raw TagsQuery JSON (overrides the convenience flags)")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.queryTags(options, chainId);
+    });
+
+  program
+    .command("queryOwners")
+    .alias("findOwners")
+    .description(
+      "Query the top owners/publishers on the selected node (auto-selects an indexing node " +
+        "when none is set).",
+    )
+    .option("--chain <chainIds>", "Filter by chain id(s), comma-separated")
+    .option("--type <types>", "Filter by asset type(s): dataset | algorithm")
+    .option("--by <key>", "Rank owners by: assets | orders")
+    .option("--size <n>", "Number of owners to return")
+    .option("--query <json>", "Raw OwnersQuery JSON (overrides the convenience flags)")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.queryOwners(options, chainId);
+    });
+
+  program
+    .command("queryStats")
+    .alias("findStats")
+    .description(
+      "Query per-chain stats (asset and order counts) on the selected node (auto-selects an " +
+        "indexing node when none is set).",
+    )
+    .option("--chain <chainIds>", "Filter by chain id(s), comma-separated")
+    .option("--owner <addresses>", "Filter by owner address(es), comma-separated")
+    .option("--type <types>", "Filter by asset type(s): dataset | algorithm")
+    .option("--query <json>", "Raw StatsQuery JSON (overrides the convenience flags)")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.queryStats(options, chainId);
+    });
+
+  program
+    .command("queryEscrowEvents")
+    .alias("findEscrowEvents")
+    .description(
+      "Query escrow events on the selected node, newest block first (auto-selects an indexing " +
+        "node when none is set).",
+    )
+    .option("--chain <chainId>", "Filter by a single chain id")
+    .option(
+      "--event-type <type>",
+      "Event type: Auth | Lock | ReLock | Claimed | Canceled | Deposit | Withdraw | Subsidized | LockSponsored | SponsorRefunded",
+    )
+    .option("--payer <address>", "Filter by payer address")
+    .option("--payee <address>", "Filter by payee address")
+    .option("--token <address>", "Filter by payment-token address")
+    .option("--provider <address>", "Filter by provider address")
+    .option("--contract <address>", "Filter by escrow contract address")
+    .option("--job-id <id>", "Filter by job id")
+    .option("--tx-id <hash>", "Filter by transaction hash")
+    .option("--reclaimable", "Only reclaimable locks")
+    .option("--sort-order <order>", "Sort by block: asc | desc")
+    .option("--page <n>", "Result page (1-based)")
+    .option("--size <n>", "Results per page")
+    .option("--query <json>", "Raw EscrowEventsQuery JSON (overrides the convenience flags)")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.queryEscrowEvents(options, chainId);
+    });
+
+  program
+    .command("queryAccessLists")
+    .alias("findAccessLists")
+    .description(
+      "Query access-list contracts (and their users) on the selected node (auto-selects an " +
+        "indexing node when none is set).",
+    )
+    .option("--chain <chainIds>", "Filter by chain id(s), comma-separated")
+    .option("--wallet <address>", "Only lists that hold this wallet")
+    .option(
+      "--contract <addresses>",
+      "Filter by access-list contract address(es), comma-separated",
+    )
+    .option("--page <n>", "Result page (1-based)")
+    .option("--size <n>", "Results per page")
+    .option("--query <json>", "Raw AccessListsQuery JSON (overrides the convenience flags)")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.queryAccessLists(options, chainId);
     });
 
   // Register --output-format on every subcommand (not on the root), so it shows in each

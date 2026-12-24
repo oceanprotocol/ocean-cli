@@ -52,6 +52,13 @@ import {
   isP2pUri,
   OceanNode,
   IndexingProviderMatch,
+  AssetsQuery,
+  OrdersQuery,
+  TagsQuery,
+  OwnersQuery,
+  StatsQuery,
+  EscrowEventsQuery,
+  AccessListsQuery,
   amountToUnits,
   getHash,
   orderAsset,
@@ -158,20 +165,6 @@ import {
   printDimensionDiagnostics,
 } from "./searchResourcesHelpers.js";
 import {
-  AssetsQueryFlags,
-  OrdersQueryFlags,
-  TagsQueryFlags,
-  OwnersQueryFlags,
-  StatsQueryFlags,
-  EscrowEventsQueryFlags,
-  AccessListsQueryFlags,
-  buildAssetsQuery,
-  buildOrdersQuery,
-  buildTagsQuery,
-  buildOwnersQuery,
-  buildStatsQuery,
-  buildEscrowEventsQuery,
-  buildAccessListsQuery,
   pickBestIndexingProvider,
   bestDialAddress,
   renderIndexingProviders,
@@ -2444,105 +2437,101 @@ export class Commands {
     return picked;
   }
 
+  /**
+   * Run a node query thunk, cleaning any node-authored error message before it propagates.
+   * A malicious or buggy node can answer an HTTP error whose plain-text body is preserved as
+   * the thrown error's `message` (OceanNodeProviderError); index.ts prints that message via
+   * out.fail() without clean(), so a crafted body could inject ANSI/control sequences into the
+   * terminal. Strip the controls here and keep the original error as `cause` for DEBUG stacks.
+   * Note: the request is built (and validated) by the caller before this runs, so a validation
+   * error never reaches here.
+   */
+  private async runNodeQuery<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error: any) {
+      throw new Error(clean(error?.message ?? String(error)), { cause: error });
+    }
+  }
+
   /** Query assets (DDOs) on a node; auto-selects an indexing node when none is set. */
-  public async queryAssets(flags: AssetsQueryFlags, fallbackChainId: number) {
-    const request = buildAssetsQuery(flags);
+  public async queryAssets(request: AssetsQuery, fallbackChainId: number) {
     const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
     const node = await this.resolveQueryNode(discoveryChain);
     const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
-    const result = await ProviderInstance.queryAssets(
-      node,
-      request,
-      AbortSignal.timeout(timeout),
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryAssets(node, request, AbortSignal.timeout(timeout)),
     );
     out.result(result, (r) => renderAssetsResult(r));
   }
 
   /** Query orders on a node; auto-selects an indexing node when none is set. */
-  public async queryOrders(flags: OrdersQueryFlags, fallbackChainId: number) {
-    const request = buildOrdersQuery(flags);
+  public async queryOrders(request: OrdersQuery, fallbackChainId: number) {
     const node = await this.resolveQueryNode(fallbackChainId);
     const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
-    const result = await ProviderInstance.queryOrders(
-      node,
-      request,
-      AbortSignal.timeout(timeout),
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryOrders(node, request, AbortSignal.timeout(timeout)),
     );
     out.result(result, (r) => renderOrdersResult(r));
   }
 
   /** Query the top tags on a node; auto-selects an indexing node when none is set. */
-  public async queryTags(flags: TagsQueryFlags, fallbackChainId: number) {
-    const request = buildTagsQuery(flags);
+  public async queryTags(request: TagsQuery, fallbackChainId: number) {
     const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
     const node = await this.resolveQueryNode(discoveryChain);
     const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
-    const result = await ProviderInstance.queryTags(
-      node,
-      request,
-      AbortSignal.timeout(timeout),
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryTags(node, request, AbortSignal.timeout(timeout)),
     );
     out.result(result, (r) => renderTagsResult(r));
   }
 
   /** Query the top owners/publishers on a node; auto-selects an indexing node when none is set. */
-  public async queryOwners(flags: OwnersQueryFlags, fallbackChainId: number) {
-    const request = buildOwnersQuery(flags);
+  public async queryOwners(request: OwnersQuery, fallbackChainId: number) {
     const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
     const node = await this.resolveQueryNode(discoveryChain);
     const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
-    const result = await ProviderInstance.queryOwners(
-      node,
-      request,
-      AbortSignal.timeout(timeout),
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryOwners(node, request, AbortSignal.timeout(timeout)),
     );
     out.result(result, (r) => renderOwnersResult(r));
   }
 
   /** Query per-chain stats on a node; auto-selects an indexing node when none is set. */
-  public async queryStats(flags: StatsQueryFlags, fallbackChainId: number) {
-    const request = buildStatsQuery(flags);
+  public async queryStats(request: StatsQuery, fallbackChainId: number) {
     const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
     const node = await this.resolveQueryNode(discoveryChain);
     const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
-    const result = await ProviderInstance.queryStats(
-      node,
-      request,
-      AbortSignal.timeout(timeout),
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryStats(node, request, AbortSignal.timeout(timeout)),
     );
     out.result(result, (r) => renderStatsResult(r));
   }
 
   /** Query escrow events on a node; auto-selects an indexing node when none is set. */
   public async queryEscrowEvents(
-    flags: EscrowEventsQueryFlags,
+    request: EscrowEventsQuery,
     fallbackChainId: number,
   ) {
-    const request = buildEscrowEventsQuery(flags);
     const discoveryChain = request.filter?.chainId ?? fallbackChainId;
     const node = await this.resolveQueryNode(discoveryChain);
     const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
-    const result = await ProviderInstance.queryEscrowEvents(
-      node,
-      request,
-      AbortSignal.timeout(timeout),
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryEscrowEvents(node, request, AbortSignal.timeout(timeout)),
     );
     out.result(result, (r) => renderEscrowEventsResult(r));
   }
 
   /** Query access-list contracts on a node; auto-selects an indexing node when none is set. */
   public async queryAccessLists(
-    flags: AccessListsQueryFlags,
+    request: AccessListsQuery,
     fallbackChainId: number,
   ) {
-    const request = buildAccessListsQuery(flags);
     const discoveryChain = request.filter?.chainIds?.[0] ?? fallbackChainId;
     const node = await this.resolveQueryNode(discoveryChain);
     const timeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
-    const result = await ProviderInstance.queryAccessLists(
-      node,
-      request,
-      AbortSignal.timeout(timeout),
+    const result = await this.runNodeQuery(() =>
+      ProviderInstance.queryAccessLists(node, request, AbortSignal.timeout(timeout)),
     );
     out.result(result, (r) => renderAccessListsResult(r));
   }

@@ -149,7 +149,9 @@ export function parseList(value?: string): string[] {
 export function parseChainIds(value?: string): number[] {
   return parseList(value).map((raw) => {
     const n = Number(raw);
-    if (!Number.isInteger(n) || n <= 0) {
+    // isSafeInteger (not isInteger): Number() rounds inputs above 2^53-1, so a value like
+    // "9007199254740993" would otherwise pass the check and silently query a different chain.
+    if (!Number.isSafeInteger(n) || n <= 0) {
       throw new Error(`Invalid chain id "${raw}": must be a positive integer.`);
     }
     return n;
@@ -216,17 +218,25 @@ export function buildAssetsQuery(flags: AssetsQueryFlags): AssetsQuery {
   const request: AssetsQuery = {};
   if (Object.keys(filter).length) request.filter = filter;
 
+  // Validate --sort-order on its own, before the --sort branch: otherwise a standalone
+  // `--sort-order asc` would be silently dropped and `--sort-order up` would skip validation.
+  const order = flags.sortOrder;
+  if (order && order !== "asc" && order !== "desc") {
+    throw new Error(`Invalid --sort-order "${order}": use "asc" or "desc".`);
+  }
+  const allowedSorts = ["created", "orders", "price", "tokenSymbol", "relevance"];
   if (flags.sort) {
     const by = flags.sort as NonNullable<AssetsQuery["sort"]>["by"];
-    const allowed = ["created", "orders", "price", "tokenSymbol", "relevance"];
-    if (!allowed.includes(by)) {
-      throw new Error(`Invalid --sort "${flags.sort}": use one of ${allowed.join(", ")}.`);
-    }
-    const order = flags.sortOrder;
-    if (order && order !== "asc" && order !== "desc") {
-      throw new Error(`Invalid --sort-order "${order}": use "asc" or "desc".`);
+    if (!allowedSorts.includes(by)) {
+      throw new Error(`Invalid --sort "${flags.sort}": use one of ${allowedSorts.join(", ")}.`);
     }
     request.sort = { by, ...(order ? { order: order as "asc" | "desc" } : {}) };
+  } else if (order) {
+    // The node's sort request requires a field, so an order with no field is unusable.
+    throw new Error(
+      `--sort-order "${order}" needs --sort: also pass --sort <field> ` +
+        `(one of ${allowedSorts.join(", ")}).`,
+    );
   }
 
   const page = parseCount(flags.page, "page");
@@ -314,7 +324,8 @@ function assertBy(value: string): "assets" | "orders" {
 /** A single positive-integer chain id (the escrow-events filter takes one, not a list). */
 export function parseSingleChainId(value: string): number {
   const n = Number(value.trim());
-  if (!Number.isInteger(n) || n <= 0) {
+  // isSafeInteger: reject values Number() cannot represent exactly (see parseChainIds).
+  if (!Number.isSafeInteger(n) || n <= 0) {
     throw new Error(`Invalid --chain "${value}": must be a single positive integer.`);
   }
   return n;
@@ -536,7 +547,9 @@ function assetLine(asset: unknown): string {
   const meta = d.metadata || d.credentialSubject?.metadata || {};
   const name = clean(meta.name) || "(no name)";
   const type = clean(meta.type);
-  const chain = d.chainId !== undefined ? ` chain ${clean(d.chainId)}` : "";
+  // DDO v5 carries chainId under credentialSubject (like metadata), not at the top level.
+  const chainId = d.chainId ?? d.credentialSubject?.chainId;
+  const chain = chainId !== undefined ? ` chain ${clean(chainId)}` : "";
   return `  ${clean(d.id)}\n     ${name}${type ? ` [${type}]` : ""}${chain}`;
 }
 

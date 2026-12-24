@@ -46,6 +46,15 @@ import {
 } from "./searchResourcesHelpers.js";
 import { interactiveResourceSearch } from "./searchResourcesFlow.js";
 import {
+  buildAssetsQuery,
+  buildOrdersQuery,
+  buildTagsQuery,
+  buildOwnersQuery,
+  buildStatsQuery,
+  buildEscrowEventsQuery,
+  buildAccessListsQuery,
+} from "./indexingQueryHelpers.js";
+import {
   loadRegistry,
   getActiveChainId,
   getSigner,
@@ -4965,11 +4974,13 @@ export async function createCLI() {
       "Chain id to find indexing nodes for (defaults to the active/default chain)",
     )
     .action(async (options) => {
+      // Validate the chain flag before initializeSigner() so a bad --chain fails with its own
+      // argument error, not an unrelated RPC-verification error from signer setup.
+      const explicitChain =
+        options.chain !== undefined ? parsePositiveChainId(options.chain) : undefined;
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      const searchChain =
-        options.chain !== undefined ? parsePositiveChainId(options.chain) : chainId;
-      await commands.searchIndexingNodes(searchChain);
+      await commands.searchIndexingNodes(explicitChain ?? chainId);
     });
 
   program
@@ -4993,9 +5004,12 @@ export async function createCLI() {
     .option("--size <n>", "Results per page")
     .option("--query <json>", "Raw AssetsQuery JSON (overrides the convenience flags)")
     .action(async (options) => {
+      // Build (and validate) the request before initializeSigner() so bad flags fail with their
+      // own argument error rather than an RPC-verification error from signer setup.
+      const request = buildAssetsQuery(options);
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.queryAssets(options, chainId);
+      await commands.queryAssets(request, chainId);
     });
 
   program
@@ -5016,9 +5030,10 @@ export async function createCLI() {
     .option("--size <n>", "Results per page")
     .option("--query <json>", "Raw OrdersQuery JSON (overrides the convenience flags)")
     .action(async (options) => {
+      const request = buildOrdersQuery(options);
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.queryOrders(options, chainId);
+      await commands.queryOrders(request, chainId);
     });
 
   program
@@ -5034,9 +5049,10 @@ export async function createCLI() {
     .option("--size <n>", "Number of tags to return")
     .option("--query <json>", "Raw TagsQuery JSON (overrides the convenience flags)")
     .action(async (options) => {
+      const request = buildTagsQuery(options);
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.queryTags(options, chainId);
+      await commands.queryTags(request, chainId);
     });
 
   program
@@ -5052,9 +5068,10 @@ export async function createCLI() {
     .option("--size <n>", "Number of owners to return")
     .option("--query <json>", "Raw OwnersQuery JSON (overrides the convenience flags)")
     .action(async (options) => {
+      const request = buildOwnersQuery(options);
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.queryOwners(options, chainId);
+      await commands.queryOwners(request, chainId);
     });
 
   program
@@ -5069,9 +5086,10 @@ export async function createCLI() {
     .option("--type <types>", "Filter by asset type(s): dataset | algorithm")
     .option("--query <json>", "Raw StatsQuery JSON (overrides the convenience flags)")
     .action(async (options) => {
+      const request = buildStatsQuery(options);
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.queryStats(options, chainId);
+      await commands.queryStats(request, chainId);
     });
 
   program
@@ -5099,9 +5117,10 @@ export async function createCLI() {
     .option("--size <n>", "Results per page")
     .option("--query <json>", "Raw EscrowEventsQuery JSON (overrides the convenience flags)")
     .action(async (options) => {
+      const request = buildEscrowEventsQuery(options);
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.queryEscrowEvents(options, chainId);
+      await commands.queryEscrowEvents(request, chainId);
     });
 
   program
@@ -5121,9 +5140,10 @@ export async function createCLI() {
     .option("--size <n>", "Results per page")
     .option("--query <json>", "Raw AccessListsQuery JSON (overrides the convenience flags)")
     .action(async (options) => {
+      const request = buildAccessListsQuery(options);
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.queryAccessLists(options, chainId);
+      await commands.queryAccessLists(request, chainId);
     });
 
   // Register --output-format on every subcommand (not on the root), so it shows in each

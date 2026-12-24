@@ -724,7 +724,9 @@ function optStr(value: unknown): string | undefined {
 // have an RPC for). Distinct from resolveChainId, which requires a configured chain.
 function parsePositiveChainId(raw: string): number {
   const n = Number(raw);
-  if (!Number.isInteger(n) || n <= 0) {
+  // isSafeInteger (not isInteger): Number() rounds values above 2^53-1, so "9007199254740993"
+  // would otherwise pass and search a different chain than the one the user typed.
+  if (!Number.isSafeInteger(n) || n <= 0) {
     throw new Error(`Invalid --chain "${raw}": must be a positive integer.`);
   }
   return n;

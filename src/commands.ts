@@ -2317,9 +2317,23 @@ export class Commands {
   // commands auto-discover one that indexes the relevant chain and use it for that call.
   // ---------------------------------------------------------------------------
 
+  /**
+   * Await the P2P transport, bounded by `signal`. ensureP2PReady() alone awaits the libp2p-start
+   * promise with no timeout, so a hung startup would block a discovery/query command past its
+   * deadline; race the wait against the abort so the search timeout bounds the whole operation.
+   */
+  private async ensureP2PReadyWithin(signal: AbortSignal): Promise<void> {
+    await Promise.race([
+      ensureP2PReady(),
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
+    ]);
+  }
+
   /** Search the DHT for nodes that actively index `chainId`, confirmed via live status. */
   public async searchIndexingNodes(chainId: number) {
-    await ensureP2PReady();
     out.info(
       chalk.cyan(
         `Searching the network for nodes indexing chain ${chainId}. This is a DHT lookup ` +
@@ -2327,13 +2341,17 @@ export class Commands {
       ),
     );
     const timeout = Number(process.env.SEARCH_TIMEOUT_MS) || SEARCH_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeout);
     const heartbeat = setInterval(() => {
       if (!out.isJson()) process.stdout.write(chalk.gray("."));
     }, 3000);
     try {
+      // Bound the P2P-ready wait by the same deadline as the lookup, and keep it inside the try
+      // so a timeout (or a disabled transport) reaches the handler instead of hanging/escaping.
+      await this.ensureP2PReadyWithin(signal);
       const result = await ProviderInstance.findIndexingProviders({
         chainId,
-        signal: AbortSignal.timeout(timeout),
+        signal,
       });
       clearInterval(heartbeat);
       if (!out.isJson()) process.stdout.write("\n");
@@ -2389,11 +2407,14 @@ export class Commands {
           `${discoveryChainId} to run this query against…`,
       ),
     );
-    await ensureP2PReady();
     const timeout = Number(process.env.SEARCH_TIMEOUT_MS) || SEARCH_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeout);
+    // Bound the P2P-ready wait by the discovery deadline (see ensureP2PReadyWithin); a timeout
+    // propagates to the calling query method rather than hanging the command.
+    await this.ensureP2PReadyWithin(signal);
     const found = await ProviderInstance.findIndexingProviders({
       chainId: discoveryChainId,
-      signal: AbortSignal.timeout(timeout),
+      signal,
     });
     if (found.providers.length === 0) {
       // findIndexingProviders resolves (does not throw) with an empty `providers` in two very
@@ -2445,12 +2466,20 @@ export class Commands {
    * terminal. Strip the controls here and keep the original error as `cause` for DEBUG stacks.
    * Note: the request is built (and validated) by the caller before this runs, so a validation
    * error never reaches here.
+   *
+   * The node-error classifier (`codeForError` in index.ts) keys on `httpStatus` to map a
+   * rejection to NODE_ERROR; it does not inspect `cause`, so copy that field onto the cleaned
+   * error — otherwise a wrapped node HTTP error would downgrade to UNKNOWN in the JSON envelope.
    */
   private async runNodeQuery<T>(run: () => Promise<T>): Promise<T> {
     try {
       return await run();
     } catch (error: any) {
-      throw new Error(clean(error?.message ?? String(error)), { cause: error });
+      const cleaned = new Error(clean(error?.message ?? String(error)), { cause: error });
+      if (typeof error?.httpStatus === "number") {
+        (cleaned as { httpStatus?: number }).httpStatus = error.httpStatus;
+      }
+      throw cleaned;
     }
   }
 

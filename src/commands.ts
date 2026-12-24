@@ -2397,7 +2397,13 @@ export class Commands {
   private async resolveQueryNode(discoveryChainId: number): Promise<OceanNode> {
     const current = getCurrentNodeUrl();
     if (current) {
-      if (isP2pUri(current)) await ensureP2PReady();
+      // Bound the P2P-ready wait for an already-selected P2P node too: the per-query timeout
+      // only starts after resolveQueryNode returns, so an unbounded wait here could hang any of
+      // the seven query commands indefinitely despite QUERY_TIMEOUT_MS.
+      if (isP2pUri(current)) {
+        const queryTimeout = Number(process.env.QUERY_TIMEOUT_MS) || QUERY_TIMEOUT_MS;
+        await this.ensureP2PReadyWithin(AbortSignal.timeout(queryTimeout));
+      }
       return current;
     }
     // No node selected — find one that indexes the chain and use it for this call.

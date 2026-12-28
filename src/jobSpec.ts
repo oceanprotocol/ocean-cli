@@ -63,6 +63,7 @@ export interface ServiceSpec {
   outputBucketId?: string;
   accept?: boolean;
   wait?: boolean;
+  waitReady?: boolean;
   timeout?: number;
 }
 
@@ -103,6 +104,7 @@ export interface ServiceFileInputs {
   metadata?: ServiceMetadata;
   accept?: boolean;
   wait?: boolean;
+  waitReady?: boolean;
   timeout?: number;
   subsidyProviders?: string[];
   outputBucketId?: string;
@@ -562,6 +564,7 @@ const SERVICE_KEYS = [
   "outputBucketId",
   "accept",
   "wait",
+  "waitReady",
   "timeout",
 ];
 
@@ -891,6 +894,7 @@ export function validateServiceSpec(
     outputBucketId: f.string("outputBucketId"),
     accept: f.boolean("accept"),
     wait: f.boolean("wait"),
+    waitReady: f.boolean("waitReady"),
     timeout: f.integer("timeout"),
   };
 
@@ -957,6 +961,7 @@ export function serviceSpecToInputs(spec: ServiceSpec): ServiceFileInputs {
     metadata: spec.metadata,
     accept: spec.accept,
     wait: spec.wait,
+    waitReady: spec.waitReady,
     timeout: spec.timeout,
     subsidyProviders: spec.subsidyProviders,
     outputBucketId: spec.outputBucketId,

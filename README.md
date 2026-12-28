@@ -296,6 +296,7 @@ ocean-cli stopService <serviceId>
 
 - Duration is in seconds. The CLI prints an estimated cost; the authoritative cost is shown as `Node-computed cost:` after start.
 - Start is asynchronous: it returns a `serviceId` in status `Starting (10)`, then the CLI polls until `Running (40)` (unless `--wait false`; `--timeout` defaults to 600 s). If interrupted, resume with `getServiceStatus <serviceId>`.
+- `Running (40)` only means the **container started** — a model server (vLLM, llama.cpp, ComfyUI, ...) can take minutes more before it answers requests. Pass `--wait-ready` to keep polling past `Running` until the workload reports readiness `ready` (bounded by the same `--timeout`); it is off by default so existing scripts return at `Running` as before. During any wait, image-pull and model-download progress and readiness transitions are logged as they change, so a slow warm-up shows why.
 - Escrow shortfalls do not fail the HTTP call; they surface as the job ending in `Error`. The CLI pre-verifies funds and authorization and aborts with the exact remediation commands.
 - Image spec: at most one of `--tag`, `--checksum`, `--dockerfile`. Keep the tag out of `--image`, otherwise the node builds an invalid `image:tag:latest`.
 - Containers run with `CapDrop ALL` and cannot bind ports below 1024; listen on a high port such as 8080.
@@ -304,6 +305,7 @@ ocean-cli stopService <serviceId>
 - A `--template <id>` start labels the service for the dashboard automatically (`metadata` `{"appType":"template"|"service","appId":"<id>"}`, the same labels the dashboard stamps on its own launches: `template` for a bundle or curated model, `service` for a bare one), so it shows that exact template instead of a generic "vLLM"/"ComfyUI" row and can be edited/extended there. An `--image` start carries no labels.
 - `--metadata` adds owner labels or overrides the automatic ones (your keys win). They are stored as-is and in clear, so never put secrets in them: a flat JSON object of string/number/boolean values, at most 1024 characters as JSON. On `restartService`, `--metadata` replaces the stored labels; omit it to keep them.
 - `getServiceStatus` shows your services in full; `getServices` lists all owners' services with the image spec stripped and supports `--status`, `--include-all`, `--from`.
+- When the node reports them, the status output adds a `readiness:` line (`ready` / `waiting` / `failing` / `unknown`, with the probe engine) and, during warm-up, `image pull:` and `model:` progress lines. These are optional — absent on nodes predating readiness reporting and on services with no port to probe. The probe diagnostics (`httpStatus`, `consecutiveFailures`, `lastError`, `probedUrl`, `modelId`) are **owner-only**: the node strips them from `getServices`, so they appear via `getServiceStatus` but not the node-wide list. Use `-v, --verbose` to dump the full objects.
 - `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears). `--ports` **replaces** the exposed ports (`container[:hostPort]`, comma-separated); `--ports ''` or `--ports none` clears all ports, and omitting `--ports` keeps the current ones. A port change applies independently of the REUSE/RESPEC rule, like `--cmd`. `exposedPorts` is never sent on restart.
 
 #### Templates
@@ -408,6 +410,7 @@ and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subs
 | `outputBucketId` | string | no | Non-empty |
 | `accept` | boolean | no | |
 | `wait` | boolean | no | |
+| `waitReady` | boolean | no | With `wait`, poll past `Running` until readiness `ready` |
 | `timeout` | number | no | Integer >= 1 (seconds) |
 
 ### Escrow
@@ -628,7 +631,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `getServiceTemplate` | `serviceTemplate`, `showTemplate` | `<templateId>` | `-n, --node`, `--full` |
 | `startTemplate` | `runTemplate` | `<templateId> [params]` | `-e, --env`, `-d, --duration`, `-t, --token`, `-r, --resources`, `-s, --set`, `-u, --user-data`, `--user-data-file`, `--output-bucket`, `--dry-run`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders` |
 | `saveTemplate` | `exportTemplate` | `<templateId> [file]` | `-o, --output`, `-e, --env`, `-d, --duration`, `-t, --token`, `-r, --resources`, `-s, --set`, `-u, --user-data`, `--user-data-file`, `--output-bucket`, `--chainId`, `--reference`, `--force` |
-| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--metadata`, `--accept`, `--wait`, `--timeout`, `--chainId`, `--subsidyProviders`, `--output-bucket`, `-e, --env`, `--from-json` |
+| `startService` | | `[computeEnvId] [duration] [paymentToken]` | `--template`, `-i, --image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `--cmd`, `--entrypoint`, `-p, --ports`, `-r, --resources`, `-u, --user-data`, `--user-data-file`, `--metadata`, `--accept`, `--wait`, `--wait-ready`, `--timeout`, `--chainId`, `--subsidyProviders`, `--output-bucket`, `-e, --env`, `--from-json` |
 | `getServiceStatus` | `myServices` | `[serviceId]` | `-s, --service`, `-v, --verbose` |
 | `getServices` | `listServices` | `[node]` | `-n, --node`, `--status`, `--include-all`, `--from`, `-v, --verbose` |
 | `serviceLogs` | `computeServiceLogs` | `[serviceId]` | `-s, --service`, `--since` |

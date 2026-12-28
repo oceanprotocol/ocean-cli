@@ -3008,6 +3008,7 @@ export class Commands {
     dryRun?: boolean;
     accept?: boolean;
     wait?: boolean;
+    waitReady?: boolean;
     timeout?: number;
     subsidyProviders?: string[];
     metadata?: ServiceMetadata;
@@ -3059,6 +3060,7 @@ export class Commands {
       outputBucketId: opts.outputBucketId,
       accept: opts.accept,
       wait: opts.wait,
+      waitReady: opts.waitReady,
       timeout: opts.timeout,
       subsidyProviders: opts.subsidyProviders,
       // Owner labels from the params file; startService merges the template's auto-labels under

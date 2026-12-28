@@ -3268,6 +3268,11 @@ export async function createCLI() {
       true,
     )
     .option(
+      "--wait-ready [boolean]",
+      "With --wait, keep polling past Running until the workload reports readiness 'ready' (default false). Running (40) only means the container started, not that it answers requests.",
+      toBoolean,
+    )
+    .option(
       "--timeout <seconds>",
       "Max seconds to wait for Running (default 600)",
       intFlag,
@@ -3345,6 +3350,9 @@ export async function createCLI() {
         dryRun: options.dryRun === true,
         accept: options.accept ?? file?.accept,
         wait: waitFromCli ? options.wait : (file?.wait ?? options.wait),
+        // --wait-ready has no Commander default, so it is undefined unless typed;
+        // the named option beats a params-file value, matching the repo convention.
+        waitReady: options.waitReady ?? file?.waitReady,
         timeout: cliTimeout ?? file?.timeout,
         subsidyProviders,
         metadata: file?.metadata,

@@ -106,10 +106,15 @@ function colorForStatus(status: number, text: string): string {
 // user's terminal. Strip C0/C1 control characters — including ESC — so a
 // hostile or buggy node cannot inject ANSI escapes (cursor moves, screen
 // clears, color) or break the single-line layout, and cap the length so a huge
-// lastError cannot flood the screen. Pure; safe on any string.
-export function cleanNodeText(s: string, maxLen = 200): string {
+// lastError cannot flood the screen. The TS types say these fields are strings,
+// but they come off the node API and are not runtime-enforced, so a malformed or
+// hostile node can send a non-string (object/array/number). Coerce first so a bad
+// value degrades to text instead of throwing `s.replace is not a function` and
+// crashing the polling loop. Pure; safe on any value.
+export function cleanNodeText(s: unknown, maxLen = 200): string {
+  const str = typeof s === "string" ? s : String(s ?? "");
   // eslint-disable-next-line no-control-regex
-  const stripped = s.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+  const stripped = str.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
   return stripped.length > maxLen ? `${stripped.slice(0, maxLen - 1)}…` : stripped;
 }
 
@@ -154,7 +159,11 @@ export function colorForReadiness(
 // the lib type, so it is echoed verbatim.
 export function summarizeReadiness(r: ServiceReadiness): string {
   const engine = r.engine ? ` (${cleanNodeText(r.engine, 40)})` : "";
-  const head = `${colorForReadiness(r.state, r.state)}${engine}`;
+  // `state` is a TS union but not enforced at runtime, so sanitize the displayed
+  // text like any other node string. The color switch still receives the raw
+  // enum (a spoofed value falls through to dim), and isServiceReady compares the
+  // raw structured value — so sanitizing the label never affects control flow.
+  const head = `${colorForReadiness(r.state, cleanNodeText(r.state, 40))}${engine}`;
   if (r.state === "ready") return head;
 
   const details: string[] = [];
@@ -715,7 +724,7 @@ export async function pollServiceStatus(
         waitUntil
           ? reachedTarget
             ? `${base} and report readiness 'ready' (last readiness: ${
-                lastReadinessState ?? "not reported"
+                lastReadinessState ? cleanNodeText(lastReadinessState, 40) : "not reported"
               })`
             : `${base} (never reached ${statusLabel(target)})`
           : base,

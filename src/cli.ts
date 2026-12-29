@@ -3958,6 +3958,13 @@ export async function createCLI() {
       "REPLACE the service's owner labels (flat JSON object, max 1 KB); omit to keep them. Does not force RESPEC",
     )
     .option(
+      "--wipe-cache",
+      "Delete the service's cache volume before re-creating the container, so the " +
+        "restart comes up with a fresh (empty) cache. Omit to keep the current cache " +
+        "(except after a disk-quota stop, where the node wipes the cache automatically " +
+        "regardless). Independent of REUSE/RESPEC (does not force a rebuild)",
+    )
+    .option(
       "--wait [boolean]",
       "Poll until Running (default true)",
       toBoolean,
@@ -3973,6 +3980,9 @@ export async function createCLI() {
         out.fail("INVALID_ARGUMENT", "Missing required argument: <serviceId>");
         return;
       }
+      // `wipeCache` is on ocean.js's `ServiceRestartParams` since 11.3.0-next.2; the lib
+      // forwards it in the restart body and the node deletes the cache volume on restart
+      // when true.
       const params: ServiceRestartParams = {};
       try {
         if (options.userData) {
@@ -4031,6 +4041,10 @@ export async function createCLI() {
             "--metadata",
             options.metadata,
           );
+        // Independent of REUSE/RESPEC (like ports/metadata): set the field so a bare bounce
+        // with only --wipe-cache still passes a params body (not undefined). The lib forwards
+        // it to the node, which wipes the cache on restart. Omit = keep the current cache.
+        if (options.wipeCache) params.wipeCache = true;
       } catch (e) {
         out.fail("INVALID_ARGUMENT", (e as Error).message, e);
         return;

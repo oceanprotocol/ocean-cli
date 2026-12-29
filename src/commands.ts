@@ -3765,6 +3765,8 @@ export class Commands {
 
   public async restartService(
     serviceId: string,
+    // `wipeCache` is on ocean.js's `ServiceRestartParams` (since 11.3.0-next.2): when true the
+    // node deletes the service cache volume before re-creating the container on restart.
     params?: ServiceRestartParams,
     wait?: boolean,
     timeout?: number,

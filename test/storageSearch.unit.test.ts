@@ -50,6 +50,16 @@ describe("parseStorageSearchOptions (unit)", () => {
     }
   });
 
+  it("rejects a size that loses precision or overflows Number()", () => {
+    // 9007199254740993 rounds to …92, and 309 nines becomes Infinity — both would reach the
+    // lookup as a different size, so they must be rejected, not silently coerced.
+    for (const size of ["9007199254740993", "9".repeat(309)]) {
+      expect(() => parseStorageSearchOptions({ size }), `size=${size}`).to.throw(
+        /--size/,
+      );
+    }
+  });
+
   it("rejects a half-specified payment filter (paid search)", () => {
     expect(() => parseStorageSearchOptions({ size: "5", chain: "1" })).to.throw(
       /given together/,
@@ -60,9 +70,10 @@ describe("parseStorageSearchOptions (unit)", () => {
   });
 
   it("rejects a non-positive / non-integer chain id", () => {
-    for (const chain of ["0", "-1", "1.5", "abc", ""]) {
+    for (const chain of ["0", "-1", "1.5", "abc", "", "9007199254740993"]) {
       // chain "" with a token is treated as "no chain" + token => the together-rule fires first;
-      // the others reach the chain-id check.
+      // the others reach the chain-id check. "9007199254740993" rounds in Number(), so the
+      // safe-integer guard rejects it rather than letting a wrong chain id through.
       expect(
         () => parseStorageSearchOptions({ size: "5", chain, token: USDC }),
         `chain=${chain}`,

@@ -1218,12 +1218,16 @@ export function parseStorageSearchOptions(
   raw: StorageSearchCliOptions = {},
 ): StorageSearchParams {
   const sizeStr = `${raw.size ?? ""}`.trim();
-  if (!/^\d+$/.test(sizeStr) || Number(sizeStr) < 1) {
+  const sizeGB = Number(sizeStr);
+  // Keep the strict decimal-format check, and additionally reject values that cannot survive the
+  // Number() conversion intact: a 16+ digit size silently rounds (e.g. "9007199254740993" → …92)
+  // and an enormous one becomes Infinity, either of which would reach the lookup as a different
+  // size. Number.isSafeInteger rules both out.
+  if (!/^\d+$/.test(sizeStr) || !Number.isSafeInteger(sizeGB) || sizeGB < 1) {
     throw new Error(
       `--size must be a positive integer number of GB, got "${raw.size ?? ""}".`,
     );
   }
-  const sizeGB = Number(sizeStr);
   const free = raw.free === true;
 
   const hasChain = raw.chain !== undefined && `${raw.chain}`.trim() !== "";
@@ -1248,14 +1252,17 @@ export function parseStorageSearchOptions(
   }
 
   const chainStr = `${raw.chain}`.trim();
-  if (!/^\d+$/.test(chainStr) || Number(chainStr) < 1) {
+  const chainId = Number(chainStr);
+  // Same precision guard as --size: a 16+ digit chain id would round, and a huge one become
+  // Infinity, reaching the lookup as a different chain.
+  if (!/^\d+$/.test(chainStr) || !Number.isSafeInteger(chainId) || chainId < 1) {
     throw new Error(`--chain must be a positive chain id, got "${raw.chain}".`);
   }
   const token = `${raw.token}`.trim();
   if (!ethers.isAddress(token)) {
     throw new Error(`--token must be a valid address, got "${raw.token}".`);
   }
-  return { sizeGB, free: false, chainId: Number(chainStr), token };
+  return { sizeGB, free: false, chainId, token };
 }
 
 /** What the CLI should do with a `findStorageProviders` result, decided purely (no I/O). */

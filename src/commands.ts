@@ -2384,7 +2384,10 @@ export class Commands {
    * prefilter (size is bucketed, price/pack are not on the DHT), so every candidate is confirmed
    * against its live status before it is shown. An empty result is a normal outcome, not an error.
    */
-  public async searchStorageProviders(params: StorageSearchParams) {
+  // Static on purpose: a storage-provider search is a node-free DHT lookup that signs nothing and
+  // reads no chain contract config, so it needs neither a signer nor a `Commands` instance (whose
+  // constructor would throw on a chain ocean.js has no bundled config for — see cli.ts).
+  public static async searchStorageProviders(params: StorageSearchParams) {
     await ensureP2PReady();
     const seed = getSearchSeedNode();
     const { sizeGB, free, chainId, token } = params;

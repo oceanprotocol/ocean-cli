@@ -291,6 +291,7 @@ ocean-cli restartService <serviceId>                       # reuse stored spec
 ocean-cli restartService <serviceId> --image myrepo/algo --tag v2   # rebuild on a new image
 ocean-cli restartService <serviceId> --ports 8080:30011             # re-pin exposed ports
 ocean-cli restartService <serviceId> --ports none                   # clear all ports
+ocean-cli restartService <serviceId> --wipe-cache                   # restart with a fresh cache
 ocean-cli stopService <serviceId>
 ```
 
@@ -304,7 +305,7 @@ ocean-cli stopService <serviceId>
 - A `--template <id>` start labels the service for the dashboard automatically (`metadata` `{"appType":"template"|"service","appId":"<id>"}`, the same labels the dashboard stamps on its own launches: `template` for a bundle or curated model, `service` for a bare one), so it shows that exact template instead of a generic "vLLM"/"ComfyUI" row and can be edited/extended there. An `--image` start carries no labels.
 - `--metadata` adds owner labels or overrides the automatic ones (your keys win). They are stored as-is and in clear, so never put secrets in them: a flat JSON object of string/number/boolean values, at most 1024 characters as JSON. On `restartService`, `--metadata` replaces the stored labels; omit it to keep them.
 - `getServiceStatus` shows your services in full; `getServices` lists all owners' services with the image spec stripped and supports `--status`, `--include-all`, `--from`.
-- `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears). `--ports` **replaces** the exposed ports (`container[:hostPort]`, comma-separated); `--ports ''` or `--ports none` clears all ports, and omitting `--ports` keeps the current ones. A port change applies independently of the REUSE/RESPEC rule, like `--cmd`. `exposedPorts` is never sent on restart.
+- `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears). `--ports` **replaces** the exposed ports (`container[:hostPort]`, comma-separated); `--ports ''` or `--ports none` clears all ports, and omitting `--ports` keeps the current ones. A port change applies independently of the REUSE/RESPEC rule, like `--cmd`. `exposedPorts` is never sent on restart. `--wipe-cache` deletes the service's cache volume before the container is re-created, so the restart comes up with an empty cache; omit it to keep the current cache — **except** after a disk-quota (`DiskQuotaExceeded`) stop, where the node always wipes the cache on restart regardless of this flag (re-attaching a cache ≥ the rented disk would just trip the quota again). The wipe is **irreversible** (the previous cache cannot be recovered). Like `--ports`/`--metadata` it is independent of REUSE/RESPEC (it does not force a rebuild).
 
 #### Templates
 
@@ -671,7 +672,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `getServices` | `listServices` | `[node]` | `-n, --node`, `--status`, `--include-all`, `--from`, `-v, --verbose` |
 | `serviceLogs` | `computeServiceLogs` | `[serviceId]` | `-s, --service`, `--since` |
 | `extendService` | | `[serviceId] [additionalDuration] [paymentToken]` | `-s, --service`, `--duration`, `-t, --token`, `--accept`, `--chainId`, `--subsidyProviders` |
-| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `-p, --ports`, `--metadata`, `--wait`, `--timeout` |
+| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `-p, --ports`, `--metadata`, `--wipe-cache`, `--wait`, `--timeout` |
 | `stopService` | | `[serviceId]` | `-s, --service` |
 | `mintOcean` | | | `-t, --token`, `--chainId` |
 | `generateAuthToken` | | | `--ttl`, `--valid-until`, `--audience`, `--scope`, `--allow-unverified-issuer` |

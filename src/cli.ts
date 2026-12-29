@@ -28,6 +28,7 @@ import {
   toBoolean,
   parseSubsidyProviders,
   resolveJobId,
+  parseStorageSearchOptions,
 } from "./helpers.js";
 import {
   getCurrentNodeUrl,
@@ -118,6 +119,7 @@ const NODE_FREE_COMMANDS = new Set([
   // A network-wide DHT search — a natural way to *find* a node to select, so it must work
   // before `setNode` picks one.
   "searchComputeResources",
+  "searchStorageProviders",
   // Chain/RPC management is independent of the node and must work before one is chosen.
   "addChain",
   "removeChain",
@@ -320,6 +322,7 @@ const HELP_GROUPS: HelpGroup[] = [
   {
     heading: "Persistent storage (buckets)",
     commands: [
+      "searchStorageProviders",
       "createBucket",
       "listPacks",
       "payBucket",
@@ -5009,6 +5012,44 @@ export async function createCLI() {
         ? buildParamsFromFlags(flags, chainId)
         : await runResourceWizard(chainId);
       await commands.searchComputeResources(params);
+    });
+
+  program
+    .command("searchStorageProviders")
+    .alias("findStorageNodes")
+    .description(
+      "Search the network for persistent-storage providers offering the size you need. " +
+        "Paid by default (optionally narrowed to --chain + --token); use --free for free-tier storage.",
+    )
+    .requiredOption("--size <gb>", "Storage size needed, in GB (positive integer)")
+    .option("--free", "Search free-tier storage instead of paid")
+    .option(
+      "--chain <chainId>",
+      "Paid search only: narrow to this payment chain id (requires --token)",
+    )
+    .option(
+      "--token <address>",
+      "Paid search only: narrow to this payment-token address (requires --chain)",
+    )
+    .action(async (options) => {
+      // Validate BEFORE touching the signer/RPC: this is a node-free network search, so a bad
+      // flag should fail fast with a clear message and never require a reachable chain. The pure
+      // parser is unit-tested offline.
+      let params;
+      try {
+        params = parseStorageSearchOptions({
+          size: options.size,
+          free: options.free === true,
+          chain: options.chain,
+          token: options.token,
+        });
+      } catch (error) {
+        out.fail("INVALID_ARGUMENT", error instanceof Error ? error.message : `${error}`);
+        return;
+      }
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.searchStorageProviders(params);
     });
 
   // Register --output-format on every subcommand (not on the root), so it shows in each

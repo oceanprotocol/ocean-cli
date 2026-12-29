@@ -45,6 +45,7 @@ describe("Ocean CLI Setup", function () {
         expect(stdout).to.contain("Display help for all commands");
         expect(stdout).to.contain("setNodeEnv (useNodeEnv)");
         expect(stdout).to.contain("searchComputeResources (findComputeNodes)");
+        expect(stdout).to.contain("searchStorageProviders (findStorageNodes)");
         expect(stdout).to.contain("getDDO");
         expect(stdout).to.contain("Gets DDO for an asset using the asset did");
         expect(stdout).to.contain("publish");

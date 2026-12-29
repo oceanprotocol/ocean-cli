@@ -31,7 +31,9 @@ import {
   JobSubsidyEstimate,
   AuthTokenOptions,
   UNRESTRICTED_AUDIENCE,
+  FindStorageProvidersResult,
 } from "@oceanprotocol/lib";
+import type { ErrorCode } from "./output.js";
 import { createRequire } from "module";
 
 // Resolve the ERC20 template ABI through the module system rather than a
@@ -1178,4 +1180,129 @@ export function prefundedLockUnits(
       );
   }
   return total > lockUnits ? lockUnits : total;
+}
+
+// --- Persistent-storage provider search (searchStorageProviders) -----------------------------
+
+/** Validated inputs for `Commands.searchStorageProviders`, produced by `parseStorageSearchOptions`. */
+export interface StorageSearchParams {
+  /** Desired storage size in GB (positive integer). */
+  sizeGB: number;
+  /** Search free-tier storage instead of paid. */
+  free: boolean;
+  /** Paid search only: narrow to this payment chain (always paired with `token`). */
+  chainId?: number;
+  /** Paid search only: narrow to this payment token (always paired with `chainId`). */
+  token?: string;
+}
+
+/** Raw `searchStorageProviders` CLI flags, before validation. */
+export interface StorageSearchCliOptions {
+  size?: string | number;
+  free?: boolean;
+  chain?: string | number;
+  token?: string;
+}
+
+/**
+ * Validate and normalize the raw `searchStorageProviders` flags. Pure (no network, no signer), so
+ * it runs before signer/P2P init and is unit-testable offline. Throws `Error(message)` on any bad
+ * input; the caller maps that to an `INVALID_ARGUMENT` failure.
+ *
+ * Rules: `--size` is a required positive integer (strict decimal — no hex/exponent). A free search
+ * (`--free`) takes no payment filter, so `--chain`/`--token` with `--free` are rejected rather than
+ * silently ignored. A paid search accepts `--chain` + `--token` only together; `--chain` must be a
+ * positive integer chain id and `--token` a valid address.
+ */
+export function parseStorageSearchOptions(
+  raw: StorageSearchCliOptions = {},
+): StorageSearchParams {
+  const sizeStr = `${raw.size ?? ""}`.trim();
+  if (!/^\d+$/.test(sizeStr) || Number(sizeStr) < 1) {
+    throw new Error(
+      `--size must be a positive integer number of GB, got "${raw.size ?? ""}".`,
+    );
+  }
+  const sizeGB = Number(sizeStr);
+  const free = raw.free === true;
+
+  const hasChain = raw.chain !== undefined && `${raw.chain}`.trim() !== "";
+  const hasToken = raw.token !== undefined && `${raw.token}`.trim() !== "";
+
+  if (free) {
+    if (hasChain || hasToken) {
+      throw new Error(
+        "--chain/--token apply only to a paid search; omit them when using --free.",
+      );
+    }
+    return { sizeGB, free: true };
+  }
+
+  if (hasChain !== hasToken) {
+    throw new Error(
+      "--chain and --token must be given together (they narrow a paid search to one payment token/chain).",
+    );
+  }
+  if (!hasChain) {
+    return { sizeGB, free: false };
+  }
+
+  const chainStr = `${raw.chain}`.trim();
+  if (!/^\d+$/.test(chainStr) || Number(chainStr) < 1) {
+    throw new Error(`--chain must be a positive chain id, got "${raw.chain}".`);
+  }
+  const token = `${raw.token}`.trim();
+  if (!ethers.isAddress(token)) {
+    throw new Error(`--token must be a valid address, got "${raw.token}".`);
+  }
+  return { sizeGB, free: false, chainId: Number(chainStr), token };
+}
+
+/** What the CLI should do with a `findStorageProviders` result, decided purely (no I/O). */
+export type StorageSearchOutcome =
+  | { status: "fail"; code: ErrorCode; message: string }
+  | { status: "ok"; warn?: string; emptyMessage?: string };
+
+/**
+ * Decide how `searchStorageProviders` reports a result. Pure, so it is unit-testable offline.
+ *
+ * The key subtlety (and the reason this is not inline): ocean.js swallows a DHT-walk timeout —
+ * `getProvidersForStringResult` catches the abort and resolves with `partial: true` and an empty
+ * `providers`, rather than throwing. So a timed-out search must be turned into a FAILURE here (an
+ * empty+partial result), otherwise a scripted caller cannot tell "nothing offers this" (a clean
+ * empty) from "the search timed out" (incomplete). A partial result that still found providers is
+ * only a warning; a clean empty result carries an explanatory hint.
+ */
+export function storageSearchOutcome(
+  result: FindStorageProvidersResult,
+  params: StorageSearchParams,
+  timeoutMs: number,
+): StorageSearchOutcome {
+  const empty = result.providers.length === 0;
+  if (result.partial && empty) {
+    return {
+      status: "fail",
+      code: "NODE_UNREACHABLE",
+      message:
+        `Storage-provider search was incomplete (${result.error ?? "the DHT lookup ended early"}) ` +
+        `and found nothing within ${timeoutMs} ms — most likely no peers answered in time. ` +
+        "Raise SEARCH_TIMEOUT_MS or try again when the network is more populated; the result is not a reliable 'none exist'.",
+    };
+  }
+  const warn = result.partial
+    ? `Results may be incomplete (${result.error ?? "the lookup ended early"}); more providers may exist.`
+    : undefined;
+  if (empty) {
+    return {
+      status: "ok",
+      warn,
+      emptyMessage:
+        result.providerIds.length > 0
+          ? `No provider confirmed ${params.sizeGB} GB of ${params.free ? "free" : "paid"} storage, though ` +
+            `${result.providerIds.length} node(s) announced a matching size bucket (their live status did not ` +
+            "back it — e.g. the pack is smaller than you need, or a different token/chain)."
+          : `No node announced matching storage. Try a smaller --size, drop --chain/--token, or try --free.`,
+    };
+  }
+  return { status: "ok", warn };
 }

@@ -125,7 +125,7 @@ Every variable below (except the secrets) has a matching **config key**, so it c
 
 | Variable | Config key | Description |
 | --- | --- | --- |
-| `NODE_URL` | `nodeUrl` | The initial Ocean Node: HTTP(S) URL, libp2p peer id, or full multiaddr. The CLI starts without it, but then only the node-free commands (`setNode`, `setNodeEnv`, `getNode`, `help`, `searchComputeResources`, the chain commands, and the configuration / favourites / subsidy commands) work; everything else fails with `No Ocean Node set` until you run `setNode`. Saved by `setNode`, so you normally set it once. |
+| `NODE_URL` | `nodeUrl` | The initial Ocean Node: HTTP(S) URL, libp2p peer id, or full multiaddr. The CLI starts without it, but then only the node-free commands (`setNode`, `setNodeEnv`, `getNode`, `help`, `searchComputeResources`, `searchStorageProviders`, the chain commands, and the configuration / favourites / subsidy commands) work; everything else fails with `No Ocean Node set` until you run `setNode`. Saved by `setNode`, so you normally set it once. |
 
 **Optional** — each can be set via the env var or saved with `setConfig <config key> <value>`:
 
@@ -135,7 +135,7 @@ Every variable below (except the secrets) has a matching **config key**, so it c
 | `CHAIN_ID` | `defaultChainId` | resolved automatically | Default (active) chain for the session. Change with `setChain`. See [Nodes and chains](#nodes-and-chains). |
 | `COMPUTE_ENV_ID` | `computeEnvId` | none | Default compute environment id for the current node (set by `setNodeEnv`). |
 | `ADDRESS_FILE` | `addressFile` | ocean.js bundled addresses | Path to a contracts `address.json` for Barge / custom deployments. Without it, escrow, access-list and Ocean-token addresses come from the multi-chain set bundled with ocean.js. |
-| `DISABLE_P2P` | `disableP2P` | `false` | `true` skips libp2p. **Fatal at startup if combined with a P2P `NODE_URL`** (peer id / multiaddr). Use it only if you exclusively use HTTP nodes. `searchComputeResources` needs libp2p. |
+| `DISABLE_P2P` | `disableP2P` | `false` | `true` skips libp2p. **Fatal at startup if combined with a P2P `NODE_URL`** (peer id / multiaddr). Use it only if you exclusively use HTTP nodes. `searchComputeResources` and `searchStorageProviders` need libp2p. |
 | `BOOTSTRAP_PEERS` | `bootstrapPeers` | none | Comma-separated extra libp2p multiaddrs, added to the built-in Ocean bootstrap list. |
 | `AVOID_LOOP_RUN` | `avoidLoopRun` | `false` | `true` = one-shot: run the command and exit (use for CI and scripts). Unset = interactive. (`AVOID_LOOP_RUN=false` in the env also overrides a saved `avoidLoopRun: true`.) |
 | `INDEXING_MAX_RETRIES` | `indexing.maxRetries` | `120` | Max retries while waiting for an asset to be indexed. |
@@ -474,6 +474,11 @@ Named forms: `--name --symbol --initial-users --transferable`, and `--address --
 ### Persistent storage
 
 ```bash
+# Discover a provider on the network first (P2P/DHT search; works before setNode):
+ocean-cli searchStorageProviders --size 20                 # paid nodes selling >= 20 GB  (alias findStorageNodes)
+ocean-cli searchStorageProviders --size 20 --chain 8453 --token 0xUSDC   # ...paid with that token on that chain
+ocean-cli searchStorageProviders --size 20 --free          # free-tier storage instead
+
 ocean-cli createBucket [accessListAddress] [-w 0xRwList]    # omit for owner-only access; -w adds a read-write member
 ocean-cli addFileToBucket <bucketId> ./file.csv [fileName] # name defaults to the file's basename
 ocean-cli listBuckets [--owner 0xOwner]                    # defaults to the signer
@@ -487,6 +492,14 @@ ocean-cli listPacks [-c 8996]                              # public; the packs a
 ocean-cli createBucket -c 8996 -t 0xToken -p 10gb-30d [--accept]   # buy a pack while creating
 ocean-cli payBucket <bucketId> -c 8996 -t 0xToken -p 10gb-30d [--accept]  # renew / upgrade / finish a pendingRecovery
 ```
+
+**Finding a storage provider.** `searchStorageProviders` (alias `findStorageNodes`) is a P2P/DHT
+search (needs libp2p, so not with `DISABLE_P2P=true`; works before `setNode`). `--size <gb>` is
+required; it searches **paid** storage by default and `--free` searches free-tier storage instead.
+For a paid search, `--chain <id>` + `--token <addr>` (given together) narrow results to a payment
+token/chain; they apply only to a paid search and are **rejected** when combined with `--free`. The DHT match is a coarse prefilter (size is bucketed), so the CLI confirms each
+candidate against its live status and prints only nodes that really offer the size — each with its
+qualifying packs (id/size/duration/price/token) or free size cap, ready to feed into `createBucket`.
 
 `downloadBucketFile` (alias `downloadFromBucket`) streams the file to
 `destPath` (default: current dir) under the file's basename. With `offset` `0`
@@ -683,6 +696,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `addToAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
 | `checkAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
 | `removeFromAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
+| `searchStorageProviders` | `findStorageNodes` | | `--size` (required), `--free`, `--chain`, `--token` |
 | `createBucket` | | `[accessListAddress]` | `-w, --write`, `-c, --chainId`, `-t, --token`, `-p, --packId`, `-s, --subsidy`, `--accept`, `--idempotency-key` |
 | `listPacks` | | | `-c, --chainId` |
 | `payBucket` | | `<bucketId>` | `-c, --chainId`, `-t, --token`, `-p, --packId`, `-s, --subsidy`, `--accept` |

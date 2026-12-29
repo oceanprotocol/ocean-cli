@@ -28,6 +28,7 @@ import {
   toBoolean,
   parseSubsidyProviders,
   resolveJobId,
+  parseStorageSearchOptions,
 } from "./helpers.js";
 import {
   getCurrentNodeUrl,
@@ -118,6 +119,7 @@ const NODE_FREE_COMMANDS = new Set([
   // A network-wide DHT search — a natural way to *find* a node to select, so it must work
   // before `setNode` picks one.
   "searchComputeResources",
+  "searchStorageProviders",
   // Chain/RPC management is independent of the node and must work before one is chosen.
   "addChain",
   "removeChain",
@@ -320,6 +322,7 @@ const HELP_GROUPS: HelpGroup[] = [
   {
     heading: "Persistent storage (buckets)",
     commands: [
+      "searchStorageProviders",
       "createBucket",
       "listPacks",
       "payBucket",
@@ -826,6 +829,14 @@ export async function createCLI() {
     "getSubsidyStatus",
     "getSubsidyProviderStatus",
   ].includes(argv[0]);
+  // A storage-provider search is a network-wide DHT lookup, not a call to the saved node, so the
+  // startup reachability probe of that node is wasted work for it. (It still needs libp2p, which
+  // startP2P warms up eagerly in loop mode — that is by design and not a probe of the saved node;
+  // the command itself validates its flags before any further work, so bad args fail fast.)
+  const isNodeFreeSearch = [
+    "searchStorageProviders",
+    "findStorageNodes",
+  ].includes(argv[0]);
 
   if (!skipStartupConfig) {
     const pathProblem = configPathProblem();
@@ -924,12 +935,19 @@ export async function createCLI() {
       startP2P(process.env.NODE_URL);
     }
 
-    if (hasNode() && !isBootstrap && !isNodeSwitch && !isNodeFreeRpcCommand) {
+    if (
+      hasNode() &&
+      !isBootstrap &&
+      !isNodeSwitch &&
+      !isNodeFreeRpcCommand &&
+      !isNodeFreeSearch
+    ) {
       // Confirms the startup node is reachable before the user types anything. For a
       // P2P node the status call dials the peer, which is what the old wait-for-peer
       // polling loop used to do. Skipped for config/bootstrap and node-switch commands:
       // they do not use the saved node (a node-switch is about to replace it), so probing
-      // it is wasted work and, under DISABLE_P2P + a P2P node, a misleading error.
+      // it is wasted work and, under DISABLE_P2P + a P2P node, a misleading error. Also
+      // skipped for a node-free storage search, which walks the DHT rather than the node.
       const status = await validateNode(getCurrentNodeUrl());
       if (status) {
         out.info(
@@ -5009,6 +5027,47 @@ export async function createCLI() {
         ? buildParamsFromFlags(flags, chainId)
         : await runResourceWizard(chainId);
       await commands.searchComputeResources(params);
+    });
+
+  program
+    .command("searchStorageProviders")
+    .alias("findStorageNodes")
+    .description(
+      "Search the network for persistent-storage providers offering the size you need. " +
+        "Paid by default (optionally narrowed to --chain + --token); use --free for free-tier storage.",
+    )
+    .requiredOption("--size <gb>", "Storage size needed, in GB (positive integer)")
+    .option("--free", "Search free-tier storage instead of paid")
+    .option(
+      "--chain <chainId>",
+      "Paid search only: narrow to this payment chain id (requires --token)",
+    )
+    .option(
+      "--token <address>",
+      "Paid search only: narrow to this payment-token address (requires --chain)",
+    )
+    .action(async (options) => {
+      // Validate BEFORE touching the signer/RPC: this is a node-free network search, so a bad
+      // flag should fail fast with a clear message and never require a reachable chain. The pure
+      // parser is unit-tested offline.
+      let params;
+      try {
+        params = parseStorageSearchOptions({
+          size: options.size,
+          free: options.free === true,
+          chain: options.chain,
+          token: options.token,
+        });
+      } catch (error) {
+        out.fail("INVALID_ARGUMENT", error instanceof Error ? error.message : `${error}`);
+        return;
+      }
+      // A storage-provider search is a node-free DHT lookup: it signs nothing and reads no chain
+      // contract config, so call the static search directly instead of building a signer and a
+      // Commands instance. That is also what lets --free (and a paid search) run on a chain
+      // ocean.js has no bundled config for — constructing Commands there would throw before the
+      // search could start.
+      await Commands.searchStorageProviders(params);
     });
 
   // Register --output-format on every subcommand (not on the root), so it shows in each

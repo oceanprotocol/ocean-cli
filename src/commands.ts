@@ -27,6 +27,8 @@ import {
   parseAuthTokenOptions,
   AuthTokenCliOptions,
   mergeSavedSubsidyProviders,
+  StorageSearchParams,
+  storageSearchOutcome,
 } from "./helpers.js";
 import {
   enabledSubsidyProviderAddresses,
@@ -67,6 +69,8 @@ import {
   ComputeEnvironment,
   ComputeResourceRequest,
   ComputeSearchDimensionResult,
+  FindStorageProvidersResult,
+  StorageProviderMatch,
   BucketMount,
   ServiceJob,
   ServiceJobListed,
@@ -164,6 +168,45 @@ const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 // long each tier takes. 60s matches the lib's per-query DHT timeout default; overridable via
 // SEARCH_TIMEOUT_MS.
 const SEARCH_TIMEOUT_MS = 60_000;
+
+/**
+ * Renders the confirmed storage providers (human mode). A match with packs (a paid pack, or a
+ * free `price:0` pack on a paid node) lists each qualifying pack (id, size, duration, price,
+ * token/chain) so the operator can copy a `createPersistentStorageBucket` target; a free-mode
+ * match (no packs) shows the node's free size cap (or "unlimited"). Exported for unit tests.
+ */
+export function printStorageProviders(
+  providers: StorageProviderMatch[],
+  params: StorageSearchParams,
+): void {
+  console.log(
+    chalk.green(
+      `\nFound ${providers.length} storage provider(s) offering >= ${params.sizeGB} GB:`,
+    ),
+  );
+  for (const p of providers) {
+    const nodeId = p.node.nodeId;
+    console.log(chalk.bold(`\n• ${nodeId}`));
+    // Branch on whether packs were returned, not on `paid`: a paid match always has packs, a
+    // free-pack match (paid node, price 0) also has packs and must list them, and only a true
+    // free-mode match (packs empty) falls through to the free-size line. Keying on `paid` would
+    // mislabel a hypothetical paid-but-empty match as "free storage".
+    if (p.packs.length > 0) {
+      for (const pack of p.packs) {
+        const gated =
+          pack.accessList && pack.accessList.length > 0 ? " [access-list gated]" : "";
+        console.log(
+          `    pack ${chalk.cyan(pack.id)}: ${pack.sizeGB} GB / ${pack.durationDays} d / ` +
+            `${pack.price} (token ${pack.feeToken} on chain ${pack.chainId})${gated}`,
+        );
+      }
+    } else {
+      const cap =
+        p.freeSizeGB === undefined ? "unlimited" : `${p.freeSizeGB} GB per bucket`;
+      console.log(`    free storage (${cap})`);
+    }
+  }
+}
 
 // A node log endpoint streams in follow mode: it stays open for as long as the
 // container lives, so reading it to the end never returns. Left unbounded, undici
@@ -2331,6 +2374,86 @@ export class Commands {
     // Human mode prints the table; JSON mode carries the matched rows in the envelope.
     if (!out.isJson()) printRows(rows, params);
     out.result({ providers: rows });
+  }
+
+  /**
+   * Discover persistent-storage providers across the network that offer the size you need, via
+   * `ProviderInstance.findStorageProviders` (a P2P/DHT lookup with no HTTP equivalent). A paid
+   * search (the default) finds nodes selling a pack big enough — optionally narrowed to a payment
+   * `--chain` + `--token`; `--free` searches free-tier storage instead. The DHT hit is a coarse
+   * prefilter (size is bucketed, price/pack are not on the DHT), so every candidate is confirmed
+   * against its live status before it is shown. An empty result is a normal outcome, not an error.
+   */
+  // Static on purpose: a storage-provider search is a node-free DHT lookup that signs nothing and
+  // reads no chain contract config, so it needs neither a signer nor a `Commands` instance (whose
+  // constructor would throw on a chain ocean.js has no bundled config for — see cli.ts).
+  public static async searchStorageProviders(params: StorageSearchParams) {
+    await ensureP2PReady();
+    const seed = getSearchSeedNode();
+    const { sizeGB, free, chainId, token } = params;
+
+    out.info(
+      chalk.cyan(
+        `Searching the network for ${free ? "FREE" : "paid"} storage providers offering >= ${sizeGB} GB ` +
+          `(seed ${seed.slice(0, 24)}…).`,
+      ),
+    );
+    out.info(
+      chalk.gray(
+        "This is a DHT lookup and can take up to ~1 minute — please wait, do not type until " +
+          "results appear.",
+      ),
+    );
+
+    const timeout = Number(process.env.SEARCH_TIMEOUT_MS) || SEARCH_TIMEOUT_MS;
+    if (!out.isJson()) process.stdout.write(chalk.cyan("\nSearching..."));
+    const heartbeat = setInterval(() => {
+      if (!out.isJson()) process.stdout.write(chalk.gray("."));
+    }, 3000);
+
+    let result: FindStorageProvidersResult;
+    try {
+      result = await ProviderInstance.findStorageProviders({
+        sizeGB,
+        free,
+        chainId,
+        token,
+        signal: AbortSignal.timeout(timeout),
+      });
+    } catch (error) {
+      // A genuine throw (e.g. P2P not initialized) — distinct from the DHT-walk timeout, which the
+      // lib swallows into `partial` (handled by storageSearchOutcome below), not a rejection here.
+      clearInterval(heartbeat);
+      if (!out.isJson()) process.stdout.write("\n");
+      const timedOut =
+        error?.name === "TimeoutError" || error?.name === "AbortError";
+      out.fail(
+        timedOut ? "NODE_UNREACHABLE" : "NODE_ERROR",
+        `Storage-provider search failed: ${errMsg(error)}`,
+      );
+      return;
+    }
+    clearInterval(heartbeat);
+    if (!out.isJson()) process.stdout.write("\n");
+
+    // Decide reporting purely. Crucially this turns a timed-out (empty + partial) search into a
+    // NODE_UNREACHABLE failure — the lib resolves a DHT timeout rather than throwing, so without
+    // this a scripted caller could not tell a real "none exist" from a timeout.
+    const outcome = storageSearchOutcome(result, params, timeout);
+    if (outcome.status === "fail") {
+      out.fail(outcome.code, outcome.message);
+      return;
+    }
+    if (outcome.warn) out.warn(outcome.warn);
+
+    if (result.providers.length === 0) {
+      out.info(chalk.yellow(outcome.emptyMessage ?? "No matching storage providers."));
+      out.result({ providers: [] });
+      return;
+    }
+
+    if (!out.isJson()) printStorageProviders(result.providers, params);
+    out.result({ providers: result.providers });
   }
 
   public async computeStreamableLogs(args: string[]) {

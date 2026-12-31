@@ -599,6 +599,28 @@ describe("jobSpec", function () {
       );
       expect(msgOf(r, "metadata")).to.contain("at most 1024");
     });
+
+    it("41b waitReady true/false pass through", () => {
+      expect(v(base({ waitReady: true })).value!.waitReady).to.equal(true);
+      expect(v(base({ waitReady: false })).value!.waitReady).to.equal(false);
+    });
+
+    it("41c waitReady omitted is undefined (not false)", () => {
+      expect(v(base()).value!.waitReady).to.equal(undefined);
+    });
+
+    it("41d waitReady must be a boolean (non-boolean rejected, value not echoed)", () => {
+      const r = v(base({ waitReady: "yes" }));
+      expect(r.errors.length).to.be.greaterThan(0);
+      const msg = JSON.stringify(r.errors);
+      expect(msg).to.include("waitReady");
+      expect(msg).to.not.include("yes"); // spec values may hold secrets
+    });
+
+    it("41e an unknown key is still rejected alongside waitReady", () => {
+      const r = v(base({ waitReady: true, bogusKey: 1 }));
+      expect(JSON.stringify(r.errors)).to.include("bogusKey");
+    });
   });
 
   describe("service metadata (--metadata)", () => {
@@ -705,6 +727,11 @@ describe("jobSpec", function () {
         { bucketId: "b1", mode: "rw" },
         { bucketId: "b2" },
       ]);
+    });
+
+    it("42b maps waitReady through to inputs", () => {
+      expect(toInputs(base({ waitReady: true })).waitReady).to.equal(true);
+      expect(toInputs(base()).waitReady).to.equal(undefined);
     });
 
     it("43 inline additionalDockerFiles", () => {

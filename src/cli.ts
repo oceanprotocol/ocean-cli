@@ -2797,6 +2797,15 @@ export async function createCLI() {
           return;
         }
 
+        // User-mounted persistent-storage buckets (ocean-node #1679). Validate the CLI flag
+        // here, in the offline block, so an invalid mount aborts before compute initialization
+        // and the payment prompt — never after a network call. null = a bad spec was already
+        // reported by parseBucketMounts. The flag wins over the JSON file (precedence: named
+        // option > JSON file), matching every other field.
+        const cliBuckets = parseBucketMounts(options.bucket);
+        if (cliBuckets === null) return;
+        const buckets = cliBuckets ?? file?.buckets;
+
         const { signer, chainId } = await initializeSigner();
         const commands = new Commands(signer, chainId);
 
@@ -2918,13 +2927,6 @@ export async function createCLI() {
           svcIds,
           algoSvcId,
         ];
-
-        // User-mounted persistent-storage buckets (ocean-node #1679). null = a bad spec was
-        // already reported by parseBucketMounts; abort before starting the job. The flag wins
-        // over the JSON file (precedence: named option > JSON file), matching every other field.
-        const cliBuckets = parseBucketMounts(options.bucket);
-        if (cliBuckets === null) return;
-        const buckets = cliBuckets ?? file?.buckets;
 
         // computeStart owns the result (out.result with the job / out.fail on failure).
         const started = await commands.computeStart(
@@ -3064,6 +3066,14 @@ export async function createCLI() {
           );
           return;
         }
+
+        // Validate the CLI bucket mounts up front, before the signer round-trip, so an
+        // invalid mount aborts before any network call. null = a bad spec was already
+        // reported. Flag wins over the JSON file (precedence: named option > JSON file).
+        const cliBuckets = parseBucketMounts(options.bucket);
+        if (cliBuckets === null) return;
+        const buckets = cliBuckets ?? file?.buckets;
+
         const { signer, chainId } = await initializeSigner();
         const commands = new Commands(signer, chainId);
         // Free compute is single-chain signing only (no ordering/escrow): route the
@@ -3073,10 +3083,6 @@ export async function createCLI() {
           null
         )
           return;
-        // Flag wins over the JSON file (precedence: named option > JSON file).
-        const cliBuckets = parseBucketMounts(options.bucket);
-        if (cliBuckets === null) return;
-        const buckets = cliBuckets ?? file?.buckets;
         await commands.freeComputeStart(
           [null, dsDids, aDid, envId, outputLocation, svcIds, algoSvcId],
           buckets,
@@ -3690,6 +3696,14 @@ export async function createCLI() {
         return;
       }
 
+      // User-mounted persistent-storage buckets (ocean-node #1679). Validate the CLI flag
+      // here, in the offline block, so an invalid mount aborts before the signer round-trip
+      // and subsidy-provider resolution — never after a network call. null = a bad spec was
+      // already reported. Flag wins over the JSON file (precedence: named option > JSON file).
+      const cliBuckets = parseBucketMounts(options.bucket);
+      if (cliBuckets === null) return;
+      const buckets = cliBuckets ?? file?.buckets;
+
       // --wait has a Commander default (true), so options.wait is always set. Only let it
       // beat the file when the user actually typed it.
       const waitFromCli = command.getOptionValueSource("wait") === "cli";
@@ -3709,12 +3723,6 @@ export async function createCLI() {
         subsidyProviders,
         servicePaymentChainId,
       );
-      // User-mounted persistent-storage buckets (ocean-node #1679). null = a bad spec was
-      // already reported; abort before starting the service. The flag wins over the JSON file
-      // (precedence: named option > JSON file), matching every other field.
-      const cliBuckets = parseBucketMounts(options.bucket);
-      if (cliBuckets === null) return;
-      const buckets = cliBuckets ?? file?.buckets;
       await commands.startService({
         envId,
         duration: serviceDuration,

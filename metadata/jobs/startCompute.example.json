@@ -9,6 +9,10 @@
     { "id": "ram", "amount": 1073741824 },
     { "id": "disk", "amount": 0 }
   ],
+  "buckets": [
+    "read-only-bucket-id",
+    { "bucketId": "writable-bucket-id", "mode": "rw" }
+  ],
   "chainId": 8996,
   "accept": false
 }

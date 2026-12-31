@@ -5,6 +5,10 @@
   "image": "nginxinc/nginx-unprivileged",
   "tag": "alpine",
   "ports": [8888, { "containerPort": 8080, "hostPort": 30010 }],
+  "buckets": [
+    "read-only-bucket-id",
+    { "bucketId": "writable-bucket-id", "mode": "rw" }
+  ],
   "chainId": 8996,
   "accept": false
 }

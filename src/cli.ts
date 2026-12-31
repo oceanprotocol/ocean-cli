@@ -5,7 +5,7 @@ import {
   errMsg,
   type OutputFormat,
 } from "./output.js";
-import { Commands } from "./commands.js";
+import { Commands, parseBucketMounts } from "./commands.js";
 import * as admin from "./adminCommands.js";
 import fs from "fs";
 import path from "path";
@@ -28,6 +28,7 @@ import {
   toBoolean,
   parseSubsidyProviders,
   resolveJobId,
+  parseStorageSearchOptions,
 } from "./helpers.js";
 import {
   getCurrentNodeUrl,
@@ -118,6 +119,7 @@ const NODE_FREE_COMMANDS = new Set([
   // A network-wide DHT search — a natural way to *find* a node to select, so it must work
   // before `setNode` picks one.
   "searchComputeResources",
+  "searchStorageProviders",
   // Chain/RPC management is independent of the node and must work before one is chosen.
   "addChain",
   "removeChain",
@@ -320,7 +322,10 @@ const HELP_GROUPS: HelpGroup[] = [
   {
     heading: "Persistent storage (buckets)",
     commands: [
+      "searchStorageProviders",
       "createBucket",
+      "listPacks",
+      "payBucket",
       "addFileToBucket",
       "listBuckets",
       "listFilesInBucket",
@@ -824,6 +829,14 @@ export async function createCLI() {
     "getSubsidyStatus",
     "getSubsidyProviderStatus",
   ].includes(argv[0]);
+  // A storage-provider search is a network-wide DHT lookup, not a call to the saved node, so the
+  // startup reachability probe of that node is wasted work for it. (It still needs libp2p, which
+  // startP2P warms up eagerly in loop mode — that is by design and not a probe of the saved node;
+  // the command itself validates its flags before any further work, so bad args fail fast.)
+  const isNodeFreeSearch = [
+    "searchStorageProviders",
+    "findStorageNodes",
+  ].includes(argv[0]);
 
   if (!skipStartupConfig) {
     const pathProblem = configPathProblem();
@@ -922,12 +935,19 @@ export async function createCLI() {
       startP2P(process.env.NODE_URL);
     }
 
-    if (hasNode() && !isBootstrap && !isNodeSwitch && !isNodeFreeRpcCommand) {
+    if (
+      hasNode() &&
+      !isBootstrap &&
+      !isNodeSwitch &&
+      !isNodeFreeRpcCommand &&
+      !isNodeFreeSearch
+    ) {
       // Confirms the startup node is reachable before the user types anything. For a
       // P2P node the status call dials the peer, which is what the old wait-for-peer
       // polling loop used to do. Skipped for config/bootstrap and node-switch commands:
       // they do not use the saved node (a node-switch is about to replace it), so probing
-      // it is wasted work and, under DISABLE_P2P + a P2P node, a misleading error.
+      // it is wasted work and, under DISABLE_P2P + a P2P node, a misleading error. Also
+      // skipped for a node-free storage search, which walks the DHT rather than the node.
       const status = await validateNode(getCurrentNodeUrl());
       if (status) {
         out.info(
@@ -2660,6 +2680,12 @@ export async function createCLI() {
       "--subsidyProviders <list>",
       "Subsidy provider contract addresses (comma-separated) to claim against. Omit to use the node's defaults; pass 'none' (or empty) to explicitly claim with no subsidy.",
     )
+    .option(
+      "--bucket <bucketId[:ro|:rw]>",
+      "Mount a persistent-storage bucket into the job at /data/persistentStorage/<bucketId>/ (ro by default). Repeatable; or comma-separate in one value.",
+      collectResource,
+      [],
+    )
     .option("--from-json <path>", FROM_JSON_DESCRIPTION)
     .action(
       async (
@@ -2770,6 +2796,15 @@ export async function createCLI() {
           );
           return;
         }
+
+        // User-mounted persistent-storage buckets (ocean-node #1679). Validate the CLI flag
+        // here, in the offline block, so an invalid mount aborts before compute initialization
+        // and the payment prompt — never after a network call. null = a bad spec was already
+        // reported by parseBucketMounts. The flag wins over the JSON file (precedence: named
+        // option > JSON file), matching every other field.
+        const cliBuckets = parseBucketMounts(options.bucket);
+        if (cliBuckets === null) return;
+        const buckets = cliBuckets ?? file?.buckets;
 
         const { signer, chainId } = await initializeSigner();
         const commands = new Commands(signer, chainId);
@@ -2899,6 +2934,7 @@ export async function createCLI() {
           paymentChainId,
           subsidyProviders,
           prefundedUnits,
+          buckets,
         );
         if (started) {
           out.info(chalk.green("Compute job started successfully."));
@@ -2955,6 +2991,12 @@ export async function createCLI() {
     .option(
       "--chainId <chainId>",
       "Chain to sign the free compute request on (defaults to the active chain). A free env does no ordering or payment.",
+    )
+    .option(
+      "--bucket <bucketId[:ro|:rw]>",
+      "Mount a persistent-storage bucket into the job at /data/persistentStorage/<bucketId>/ (ro by default). Repeatable; or comma-separate in one value.",
+      collectResource,
+      [],
     )
     .option("--from-json <path>", FROM_JSON_DESCRIPTION)
     .action(
@@ -3024,6 +3066,14 @@ export async function createCLI() {
           );
           return;
         }
+
+        // Validate the CLI bucket mounts up front, before the signer round-trip, so an
+        // invalid mount aborts before any network call. null = a bad spec was already
+        // reported. Flag wins over the JSON file (precedence: named option > JSON file).
+        const cliBuckets = parseBucketMounts(options.bucket);
+        if (cliBuckets === null) return;
+        const buckets = cliBuckets ?? file?.buckets;
+
         const { signer, chainId } = await initializeSigner();
         const commands = new Commands(signer, chainId);
         // Free compute is single-chain signing only (no ordering/escrow): route the
@@ -3033,15 +3083,10 @@ export async function createCLI() {
           null
         )
           return;
-        await commands.freeComputeStart([
-          null,
-          dsDids,
-          aDid,
-          envId,
-          outputLocation,
-          svcIds,
-          algoSvcId,
-        ]);
+        await commands.freeComputeStart(
+          [null, dsDids, aDid, envId, outputLocation, svcIds, algoSvcId],
+          buckets,
+        );
       },
     );
 
@@ -3346,6 +3391,7 @@ export async function createCLI() {
         ports: file?.ports,
         cmd: file?.cmd,
         entrypoint: file?.entrypoint,
+        buckets: file?.buckets,
         outputBucketId: inputs.outputBucketId,
         dryRun: options.dryRun === true,
         accept: options.accept ?? file?.accept,
@@ -3532,6 +3578,12 @@ export async function createCLI() {
       "--output-bucket <bucketId>",
       "Persistent-storage bucket mounted at /data/outputs",
     )
+    .option(
+      "--bucket <bucketId[:ro|:rw]>",
+      "Mount a persistent-storage bucket into the service at /data/persistentStorage/<bucketId>/ (ro by default). Repeatable; or comma-separate in one value. Immutable across restartService.",
+      collectResource,
+      [],
+    )
     .option("--from-json <path>", FROM_JSON_DESCRIPTION)
     .action(async (computeEnvId, duration, paymentToken, options, command) => {
       let file: ServiceFileInputs | undefined;
@@ -3644,6 +3696,14 @@ export async function createCLI() {
         return;
       }
 
+      // User-mounted persistent-storage buckets (ocean-node #1679). Validate the CLI flag
+      // here, in the offline block, so an invalid mount aborts before the signer round-trip
+      // and subsidy-provider resolution — never after a network call. null = a bad spec was
+      // already reported. Flag wins over the JSON file (precedence: named option > JSON file).
+      const cliBuckets = parseBucketMounts(options.bucket);
+      if (cliBuckets === null) return;
+      const buckets = cliBuckets ?? file?.buckets;
+
       // --wait has a Commander default (true), so options.wait is always set. Only let it
       // beat the file when the user actually typed it.
       const waitFromCli = command.getOptionValueSource("wait") === "cli";
@@ -3690,6 +3750,7 @@ export async function createCLI() {
         timeout: options.timeout ?? file?.timeout,
         subsidyProviders,
         outputBucketId: options.outputBucket ?? file?.outputBucketId,
+        buckets,
       });
     });
 
@@ -3921,6 +3982,13 @@ export async function createCLI() {
       "REPLACE the service's owner labels (flat JSON object, max 1 KB); omit to keep them. Does not force RESPEC",
     )
     .option(
+      "--wipe-cache",
+      "Delete the service's cache volume before re-creating the container, so the " +
+        "restart comes up with a fresh (empty) cache. Omit to keep the current cache " +
+        "(except after a disk-quota stop, where the node wipes the cache automatically " +
+        "regardless). Independent of REUSE/RESPEC (does not force a rebuild)",
+    )
+    .option(
       "--wait [boolean]",
       "Poll until Running (default true)",
       toBoolean,
@@ -3936,6 +4004,9 @@ export async function createCLI() {
         out.fail("INVALID_ARGUMENT", "Missing required argument: <serviceId>");
         return;
       }
+      // `wipeCache` is on ocean.js's `ServiceRestartParams` since 11.3.0-next.2; the lib
+      // forwards it in the restart body and the node deletes the cache volume on restart
+      // when true.
       const params: ServiceRestartParams = {};
       try {
         if (options.userData) {
@@ -3994,6 +4065,10 @@ export async function createCLI() {
             "--metadata",
             options.metadata,
           );
+        // Independent of REUSE/RESPEC (like ports/metadata): set the field so a bare bounce
+        // with only --wipe-cache still passes a params body (not undefined). The lib forwards
+        // it to the node, which wipes the cache on restart. Omit = keep the current cache.
+        if (options.wipeCache) params.wipeCache = true;
       } catch (e) {
         out.fail("INVALID_ARGUMENT", (e as Error).message, e);
         return;
@@ -4781,16 +4856,78 @@ export async function createCLI() {
   program
     .command("createBucket")
     .description(
-      "Create a new persistent-storage bucket. Pass an access list to gate it; omit for owner-only access (chain inferred from RPC)",
+      "Create a new persistent-storage bucket. Pass an access list to gate reads; omit for owner-only access (chain inferred from RPC). On a paid node pass --chainId/--token/--packId to buy a pack (escrow is funded automatically)",
     )
     .argument(
       "[accessListAddress]",
-      "Access list contract address (0x…); omit for owner-only access",
+      "Read access list contract address (0x…); omit for owner-only access",
     )
-    .action(async (accessListAddress) => {
+    .option("-w, --write <address>", "Read-write access list contract address (0x…)")
+    .option("-c, --chainId <id>", "Payment chain id (paid node; defaults to the RPC chain)")
+    .option("-t, --token <address>", "Payment token address (paid node)")
+    .option("-p, --packId <id>", "Storage pack id to buy (paid node)")
+    .option(
+      "-s, --subsidy <addresses>",
+      "Comma-separated subsidy-provider addresses (optional)",
+    )
+    .option(
+      "--accept [boolean]",
+      "Skip the payment confirmation prompt (paid node)",
+      toBoolean,
+    )
+    .option(
+      "--idempotency-key <uuid>",
+      "Reuse this UUID (= the bucket id) to retry a paid create without double-charging",
+    )
+    .action(async (accessListAddress, options) => {
       const { signer, chainId } = await initializeSigner();
       const commands = new Commands(signer, chainId);
-      await commands.createBucket([null, accessListAddress]);
+      await commands.createBucket([null, accessListAddress], {
+        chainId: options.chainId,
+        token: options.token,
+        packId: options.packId,
+        write: options.write,
+        subsidy: options.subsidy,
+        accept: options.accept,
+        idempotencyKey: options.idempotencyKey,
+      });
+    });
+
+  program
+    .command("listPacks")
+    .description("List the paid storage packs a node offers (public; no auth)")
+    .option("-c, --chainId <id>", "Show only packs purchasable on this chain")
+    .action(async (options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.listPacks([null, options.chainId]);
+    });
+
+  program
+    .command("payBucket")
+    .description(
+      "Pay to renew or upgrade a bucket (also finishes a create that returned pendingRecovery). Funds + authorizes escrow automatically",
+    )
+    .argument("<bucketId>", "Bucket id")
+    .requiredOption("-c, --chainId <id>", "Payment chain id")
+    .requiredOption("-t, --token <address>", "Payment token address")
+    .requiredOption("-p, --packId <id>", "Storage pack id to buy")
+    .option(
+      "-s, --subsidy <addresses>",
+      "Comma-separated subsidy-provider addresses (optional)",
+    )
+    .option(
+      "--accept [boolean]",
+      "Skip the payment confirmation prompt",
+      toBoolean,
+    )
+    .action(async (bucketId, options) => {
+      const { signer, chainId } = await initializeSigner();
+      const commands = new Commands(signer, chainId);
+      await commands.payBucket(
+        [null, bucketId, options.chainId, options.token, options.packId, options.subsidy],
+        { accept: options.accept },
+      );
     });
 
   program
@@ -4928,6 +5065,47 @@ export async function createCLI() {
         ? buildParamsFromFlags(flags, chainId)
         : await runResourceWizard(chainId);
       await commands.searchComputeResources(params);
+    });
+
+  program
+    .command("searchStorageProviders")
+    .alias("findStorageNodes")
+    .description(
+      "Search the network for persistent-storage providers offering the size you need. " +
+        "Paid by default (optionally narrowed to --chain + --token); use --free for free-tier storage.",
+    )
+    .requiredOption("--size <gb>", "Storage size needed, in GB (positive integer)")
+    .option("--free", "Search free-tier storage instead of paid")
+    .option(
+      "--chain <chainId>",
+      "Paid search only: narrow to this payment chain id (requires --token)",
+    )
+    .option(
+      "--token <address>",
+      "Paid search only: narrow to this payment-token address (requires --chain)",
+    )
+    .action(async (options) => {
+      // Validate BEFORE touching the signer/RPC: this is a node-free network search, so a bad
+      // flag should fail fast with a clear message and never require a reachable chain. The pure
+      // parser is unit-tested offline.
+      let params;
+      try {
+        params = parseStorageSearchOptions({
+          size: options.size,
+          free: options.free === true,
+          chain: options.chain,
+          token: options.token,
+        });
+      } catch (error) {
+        out.fail("INVALID_ARGUMENT", error instanceof Error ? error.message : `${error}`);
+        return;
+      }
+      // A storage-provider search is a node-free DHT lookup: it signs nothing and reads no chain
+      // contract config, so call the static search directly instead of building a signer and a
+      // Commands instance. That is also what lets --free (and a paid search) run on a chain
+      // ocean.js has no bundled config for — constructing Commands there would throw before the
+      // search could start.
+      await Commands.searchStorageProviders(params);
     });
 
   // Register --output-format on every subcommand (not on the root), so it shows in each

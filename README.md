@@ -125,7 +125,7 @@ Every variable below (except the secrets) has a matching **config key**, so it c
 
 | Variable | Config key | Description |
 | --- | --- | --- |
-| `NODE_URL` | `nodeUrl` | The initial Ocean Node: HTTP(S) URL, libp2p peer id, or full multiaddr. The CLI starts without it, but then only the node-free commands (`setNode`, `setNodeEnv`, `getNode`, `help`, `searchComputeResources`, the chain commands, and the configuration / favourites / subsidy commands) work; everything else fails with `No Ocean Node set` until you run `setNode`. Saved by `setNode`, so you normally set it once. |
+| `NODE_URL` | `nodeUrl` | The initial Ocean Node: HTTP(S) URL, libp2p peer id, or full multiaddr. The CLI starts without it, but then only the node-free commands (`setNode`, `setNodeEnv`, `getNode`, `help`, `searchComputeResources`, `searchStorageProviders`, the chain commands, and the configuration / favourites / subsidy commands) work; everything else fails with `No Ocean Node set` until you run `setNode`. Saved by `setNode`, so you normally set it once. |
 
 **Optional** — each can be set via the env var or saved with `setConfig <config key> <value>`:
 
@@ -135,7 +135,7 @@ Every variable below (except the secrets) has a matching **config key**, so it c
 | `CHAIN_ID` | `defaultChainId` | resolved automatically | Default (active) chain for the session. Change with `setChain`. See [Nodes and chains](#nodes-and-chains). |
 | `COMPUTE_ENV_ID` | `computeEnvId` | none | Default compute environment id for the current node (set by `setNodeEnv`). |
 | `ADDRESS_FILE` | `addressFile` | ocean.js bundled addresses | Path to a contracts `address.json` for Barge / custom deployments. Without it, escrow, access-list and Ocean-token addresses come from the multi-chain set bundled with ocean.js. |
-| `DISABLE_P2P` | `disableP2P` | `false` | `true` skips libp2p. **Fatal at startup if combined with a P2P `NODE_URL`** (peer id / multiaddr). Use it only if you exclusively use HTTP nodes. `searchComputeResources` needs libp2p. |
+| `DISABLE_P2P` | `disableP2P` | `false` | `true` skips libp2p. **Fatal at startup if combined with a P2P `NODE_URL`** (peer id / multiaddr). Use it only if you exclusively use HTTP nodes. `searchComputeResources` and `searchStorageProviders` need libp2p. |
 | `BOOTSTRAP_PEERS` | `bootstrapPeers` | none | Comma-separated extra libp2p multiaddrs, added to the built-in Ocean bootstrap list. |
 | `AVOID_LOOP_RUN` | `avoidLoopRun` | `false` | `true` = one-shot: run the command and exit (use for CI and scripts). Unset = interactive. (`AVOID_LOOP_RUN=false` in the env also overrides a saved `avoidLoopRun: true`.) |
 | `INDEXING_MAX_RETRIES` | `indexing.maxRetries` | `120` | Max retries while waiting for an asset to be indexed. |
@@ -291,6 +291,7 @@ ocean-cli restartService <serviceId>                       # reuse stored spec
 ocean-cli restartService <serviceId> --image myrepo/algo --tag v2   # rebuild on a new image
 ocean-cli restartService <serviceId> --ports 8080:30011             # re-pin exposed ports
 ocean-cli restartService <serviceId> --ports none                   # clear all ports
+ocean-cli restartService <serviceId> --wipe-cache                   # restart with a fresh cache
 ocean-cli stopService <serviceId>
 ```
 
@@ -306,13 +307,13 @@ ocean-cli stopService <serviceId>
 - `--metadata` adds owner labels or overrides the automatic ones (your keys win). They are stored as-is and in clear, so never put secrets in them: a flat JSON object of string/number/boolean values, at most 1024 characters as JSON. On `restartService`, `--metadata` replaces the stored labels; omit it to keep them.
 - `getServiceStatus` shows your services in full; `getServices` lists all owners' services with the image spec stripped and supports `--status`, `--include-all`, `--from`.
 - When the node reports them, the status output adds a `readiness:` line (`ready` / `waiting` / `failing` / `unknown`, with the probe engine) and, during warm-up, `image pull:` and `model:` progress lines. These are optional — absent on nodes predating readiness reporting and on services with no port to probe. The probe diagnostics (`httpStatus`, `consecutiveFailures`, `lastError`, `probedUrl`, `modelId`) are **owner-only**: the node strips them from `getServices`, so they appear via `getServiceStatus` but not the node-wide list. Use `-v, --verbose` to dump the full objects.
-- `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears). `--ports` **replaces** the exposed ports (`container[:hostPort]`, comma-separated); `--ports ''` or `--ports none` clears all ports, and omitting `--ports` keeps the current ones. A port change applies independently of the REUSE/RESPEC rule, like `--cmd`. `exposedPorts` is never sent on restart.
+- `restartService` with no spec flags bounces the container unchanged (REUSE). Any of `--image --tag --checksum --dockerfile --additional-docker-files` rebuilds it on the new spec (RESPEC), keeping expiry and payment window at no extra charge. `--cmd` / `--entrypoint` replace the stored command (empty array clears). `--ports` **replaces** the exposed ports (`container[:hostPort]`, comma-separated); `--ports ''` or `--ports none` clears all ports, and omitting `--ports` keeps the current ones. A port change applies independently of the REUSE/RESPEC rule, like `--cmd`. `exposedPorts` is never sent on restart. `--wipe-cache` deletes the service's cache volume before the container is re-created, so the restart comes up with an empty cache; omit it to keep the current cache — **except** after a disk-quota (`DiskQuotaExceeded`) stop, where the node always wipes the cache on restart regardless of this flag (re-attaching a cache ≥ the rented disk would just trip the quota again). The wipe is **irreversible** (the previous cache cannot be recovered). Like `--ports`/`--metadata` it is independent of REUSE/RESPEC (it does not force a rebuild).
 
 #### Templates
 
 A node publishes *service templates*: predefined services (image, ports, command, recommended resources, and the variables you may set). `startTemplate` resolves everything `startService` needs from the template and the node, in this order:
 
-1. Offline checks: `[params]` (an inline JSON object or a path to a JSON file, using the `startService --from-json` keys — but **not** the image-defining ones: `template`, `image`, `tag`, `checksum`, `dockerfile` and `additionalDockerFiles` are rejected, since the image comes from the template. The supported overrides are `env`, `duration`, `paymentToken`, `resources`, `userData`/`userDataFile`, `ports`, `cmd`, `entrypoint`, `outputBucketId`, `chainId`, `subsidyProviders`, `accept`, `wait`, `timeout`), `--set`, `--user-data`, `--user-data-file`, `--resources`, `--subsidyProviders`. Any problem stops before the network.
+1. Offline checks: `[params]` (an inline JSON object or a path to a JSON file, using the `startService --from-json` keys — but **not** the image-defining ones: `template`, `image`, `tag`, `checksum`, `dockerfile` and `additionalDockerFiles` are rejected, since the image comes from the template. The supported overrides are `env`, `duration`, `paymentToken`, `resources`, `userData`/`userDataFile`, `ports`, `cmd`, `entrypoint`, `buckets`, `outputBucketId`, `chainId`, `subsidyProviders`, `accept`, `wait`, `timeout`), `--set`, `--user-data`, `--user-data-file`, `--resources`, `--subsidyProviders`. Any problem stops before the network.
 2. Payment chain: `--chainId` → `params.chainId` → the active chain.
 3. Variables (`userData`), merged later-wins: `params.userData`/`userDataFile` → `--user-data-file` → `--user-data` → `--set`.
 4. Fetch templates and environments from the node.
@@ -379,11 +380,12 @@ Ready-to-edit examples are in [`metadata/jobs/`](metadata/jobs/).
 | `serviceIds` | array | no | Strings or `null`; length must equal `datasets` |
 | `algoServiceId` | string | no | Non-empty |
 | `subsidyProviders` | array or `"none"` | no | Addresses (may be `[]`) or `"none"`; absent = node defaults |
+| `buckets` | array | no | User-mounted persistent-storage buckets. Each entry a `"bucketId"` / `"bucketId:ro"` / `"bucketId:rw"` string (as `--bucket`) or `{"bucketId": string, "mode"?: "ro"\|"rw"}` (default `ro`); `[]` means none |
 | `accept` | boolean | no | Skip the payment prompt |
 
-**`startFreeCompute`** allows `datasets`, `algorithm`, `env`, `output`, `serviceIds`, `algoServiceId`
-and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subsidyProviders` and
-`accept` are rejected: a free job has no payment.
+**`startFreeCompute`** allows `datasets`, `algorithm`, `env`, `output`, `serviceIds`, `algoServiceId`,
+`buckets` and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`,
+`subsidyProviders` and `accept` are rejected: a free job has no payment.
 
 **`startService`**
 
@@ -408,6 +410,7 @@ and `chainId` (same rules). `maxJobDuration`, `paymentToken`, `resources`, `subs
 | `chainId` | number | no | Integer >= 1 |
 | `subsidyProviders` | array or `"none"` | no | As `startCompute` |
 | `outputBucketId` | string | no | Non-empty |
+| `buckets` | array | no | User-mounted persistent-storage buckets. Same entry rules as `startCompute`'s `buckets` (string shorthand or `{"bucketId", "mode"?}`); immutable across `restartService` |
 | `accept` | boolean | no | |
 | `wait` | boolean | no | |
 | `waitReady` | boolean | no | With `wait`, poll past `Running` until readiness `ready` |
@@ -475,14 +478,32 @@ Named forms: `--name --symbol --initial-users --transferable`, and `--address --
 ### Persistent storage
 
 ```bash
-ocean-cli createBucket [accessListAddress]                 # omit for owner-only access
+# Discover a provider on the network first (P2P/DHT search; works before setNode):
+ocean-cli searchStorageProviders --size 20                 # paid nodes selling >= 20 GB  (alias findStorageNodes)
+ocean-cli searchStorageProviders --size 20 --chain 8453 --token 0xUSDC   # ...paid with that token on that chain
+ocean-cli searchStorageProviders --size 20 --free          # free-tier storage instead
+
+ocean-cli createBucket [accessListAddress] [-w 0xRwList]    # omit for owner-only access; -w adds a read-write member
 ocean-cli addFileToBucket <bucketId> ./file.csv [fileName] # name defaults to the file's basename
 ocean-cli listBuckets [--owner 0xOwner]                    # defaults to the signer
 ocean-cli listFilesInBucket <bucketId>
 ocean-cli getFileObject <bucketId> <fileName>              # file-object descriptor
 ocean-cli downloadBucketFile <bucketId> <fileName> [destPath] [offset]  # pull the file to disk; offset resumes/appends
 ocean-cli deleteFile <bucketId> <fileName>
+
+# Paid nodes (buckets priced as packs):
+ocean-cli listPacks [-c 8996]                              # public; the packs a node sells
+ocean-cli createBucket -c 8996 -t 0xToken -p 10gb-30d [--accept]   # buy a pack while creating
+ocean-cli payBucket <bucketId> -c 8996 -t 0xToken -p 10gb-30d [--accept]  # renew / upgrade / finish a pendingRecovery
 ```
+
+**Finding a storage provider.** `searchStorageProviders` (alias `findStorageNodes`) is a P2P/DHT
+search (needs libp2p, so not with `DISABLE_P2P=true`; works before `setNode`). `--size <gb>` is
+required; it searches **paid** storage by default and `--free` searches free-tier storage instead.
+For a paid search, `--chain <id>` + `--token <addr>` (given together) narrow results to a payment
+token/chain; they apply only to a paid search and are **rejected** when combined with `--free`. The DHT match is a coarse prefilter (size is bucketed), so the CLI confirms each
+candidate against its live status and prints only nodes that really offer the size — each with its
+qualifying packs (id/size/duration/price/token) or free size cap, ready to feed into `createBucket`.
 
 `downloadBucketFile` (alias `downloadFromBucket`) streams the file to
 `destPath` (default: current dir) under the file's basename. With `offset` `0`
@@ -497,6 +518,24 @@ node that doesn't, the command reports the error and keeps the partial file.
 # Resume: a 6-byte partial ("hello ") is already on disk; fetch the rest from byte 6
 ocean-cli downloadBucketFile <bucketId> alice-bob.txt ./out 6
 ```
+
+**Paid buckets.** When a node charges for storage, buckets are sold as **packs**
+(a fixed size + duration + price). Run `listPacks` to see them, then pass
+`-c <chainId> -t <token> -p <packId>` to `createBucket` (buy while creating) or
+`payBucket` (renew, upgrade, or finish recovery). The CLI quotes the cost, asks
+you to confirm (skip with `--accept`; required in non-TTY / `--output-format json`
+contexts), then funds and authorizes escrow for you before the node settles the
+payment. If a create reports `pendingRecovery`, the payment was taken but the
+bucket's validity was not finalized: **do not re-create** (that charges again) —
+run the `payBucket` command the CLI prints to finish it. `--write`/`-w` adds a
+read-write access-list member (read/write sharing must be enabled on the node).
+
+A paid `createBucket` always uses an **idempotency key** (= the bucket id): it is
+printed before paying, and if the create fails or its response is lost, re-running
+with `--idempotency-key <that-id>` (or `payBucket <that-id> …`) completes the
+*same* bucket instead of charging again. Pass your own `--idempotency-key` to make
+a re-run safe; otherwise the CLI generates one and prints it (and prints the exact
+recovery command on failure).
 
 ### Auth tokens
 
@@ -594,7 +633,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 
 ## Command reference
 
-82 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
+84 commands, as registered in `src/cli.ts`. `<x>` is required, `[x]` optional. A named option **overrides** its positional when both are passed. Every positional that has a matching named option is declared `[x]`, so it can be supplied **either** positionally **or** by its option alone (the command itself errors if a needed value is missing from both). The remaining `<x>` positionals have no named-option equivalent and must be given positionally — these are `setNodeEnv`, `downloadJobResults`, `restartService`, and the bucket commands (`addFileToBucket`, `listFilesInBucket`, `getFileObject`, `downloadBucketFile`, `deleteFile`). Commands with no Options entry are positional-only. `<command> --help` is authoritative.
 
 | Command | Aliases | Arguments | Options |
 | --- | --- | --- | --- |
@@ -636,7 +675,7 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `getServices` | `listServices` | `[node]` | `-n, --node`, `--status`, `--include-all`, `--from`, `-v, --verbose` |
 | `serviceLogs` | `computeServiceLogs` | `[serviceId]` | `-s, --service`, `--since` |
 | `extendService` | | `[serviceId] [additionalDuration] [paymentToken]` | `-s, --service`, `--duration`, `-t, --token`, `--accept`, `--chainId`, `--subsidyProviders` |
-| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `-p, --ports`, `--metadata`, `--wait`, `--timeout` |
+| `restartService` | | `<serviceId>` | `-u, --user-data`, `--user-data-file`, `--cmd`, `--entrypoint`, `--image`, `--tag`, `--checksum`, `--dockerfile`, `--additional-docker-files`, `-p, --ports`, `--metadata`, `--wipe-cache`, `--wait`, `--timeout` |
 | `stopService` | | `[serviceId]` | `-s, --service` |
 | `mintOcean` | | | `-t, --token`, `--chainId` |
 | `generateAuthToken` | | | `--ttl`, `--valid-until`, `--audience`, `--scope`, `--allow-unverified-issuer` |
@@ -661,7 +700,10 @@ ocean-cli mintOcean [--token 0xOcean] [--chainId 8996]     # mint test Ocean tok
 | `addToAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
 | `checkAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
 | `removeFromAccessList` | | `[address] [users]` | `-a, --address`, `-u, --users`, `--chainId` |
-| `createBucket` | | `[accessListAddress]` | |
+| `searchStorageProviders` | `findStorageNodes` | | `--size` (required), `--free`, `--chain`, `--token` |
+| `createBucket` | | `[accessListAddress]` | `-w, --write`, `-c, --chainId`, `-t, --token`, `-p, --packId`, `-s, --subsidy`, `--accept`, `--idempotency-key` |
+| `listPacks` | | | `-c, --chainId` |
+| `payBucket` | | `<bucketId>` | `-c, --chainId`, `-t, --token`, `-p, --packId`, `-s, --subsidy`, `--accept` |
 | `addFileToBucket` | | `<bucketId> <filePath> [fileName]` | |
 | `listBuckets` | | | `-o, --owner` |
 | `listFilesInBucket` | | `<bucketId>` | |

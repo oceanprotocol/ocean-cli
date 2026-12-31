@@ -119,4 +119,25 @@ describe("--from-json CLI wiring (no infra)", function () {
     expect(output).to.not.contain("is not a function");
     expect(output).to.not.contain("Missing required arguments");
   });
+
+  it("10 an invalid bucket mount in the file is reported", async () => {
+    const file = path.join(tmpDir, "bad-bucket.json");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        datasets: ["did:op:a"],
+        algorithm: "did:op:b",
+        maxJobDuration: 900,
+        paymentToken: "0x0000000000000000000000000000000000000001",
+        resources: [],
+        buckets: ["b1:rx"],
+      }),
+    );
+    const { output } = await runRepl([
+      "startCompute --from-json " + file,
+      "exit",
+    ]);
+    expect(output).to.contain("Invalid job file");
+    expect(output).to.contain("buckets[0]");
+  });
 });
